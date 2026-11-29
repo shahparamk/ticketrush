@@ -51,7 +51,7 @@ locals {
   workload_roles = "arn:aws:iam::${var.account_id}:role/ticketrush-dev-*"
 }
 
-# --- The permissions boundary: the MOST any workload role (e.g. a Lambda's) can ever do ---
+# --- The permissions boundary: the MOST any workload role (a Lambda's or a state machine's) can ever do ---
 # Jenkins may create ticketrush-dev-* roles only if they carry this boundary, so even an
 # admin policy attached to such a role is capped here. Jenkins cannot change this policy:
 # it lives in the ci/jenkins layer, which Jenkins has no access to.
@@ -92,10 +92,22 @@ data "aws_iam_policy_document" "workload_boundary" {
       "arn:aws:events:*:${var.account_id}:event-bus/ticketrush-dev-*",
     ]
   }
+  # A state machine calls our own functions (the checkout steps and the payment provider), nothing else
+  statement {
+    sid       = "InvokeOwnFunctions"
+    actions   = ["lambda:InvokeFunction"]
+    resources = ["arn:aws:lambda:*:${var.account_id}:function:ticketrush-dev-*"]
+  }
+  # Step Functions delivers execution logs through these; AWS doesn't support resource scoping for them
+  statement {
+    sid       = "StepFunctionsLogDelivery"
+    actions   = ["logs:CreateLogDelivery", "logs:GetLogDelivery", "logs:UpdateLogDelivery", "logs:DeleteLogDelivery", "logs:ListLogDeliveries", "logs:PutResourcePolicy", "logs:DescribeResourcePolicies", "logs:DescribeLogGroups"]
+    resources = ["*"]
+  }
   statement {
     sid       = "Tracing"
-    actions   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
-    resources = ["*"] # X-Ray write APIs don't support resource scoping
+    actions   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords", "xray:GetSamplingRules", "xray:GetSamplingTargets"]
+    resources = ["*"] # X-Ray APIs don't support resource scoping
   }
 }
 
@@ -165,6 +177,23 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     resources = ["arn:aws:lambda:*:${var.account_id}:function:ticketrush-dev-*"]
   }
 
+  # Step Functions: only ticketrush-dev-* state machines (and their versions and executions)
+  statement {
+    sid     = "ManageTicketRushStateMachines"
+    actions = ["states:*"]
+    resources = [
+      "arn:aws:states:*:${var.account_id}:stateMachine:ticketrush-dev-*",
+      "arn:aws:states:*:${var.account_id}:stateMachine:ticketrush-dev-*:*",
+      "arn:aws:states:*:${var.account_id}:execution:ticketrush-dev-*:*",
+    ]
+  }
+  # Checks a definition before saving it; it touches no resource
+  statement {
+    sid       = "ValidateStateMachineDefinitions"
+    actions   = ["states:ValidateStateMachineDefinition"]
+    resources = ["*"]
+  }
+
   # API Gateway HTTP APIs, only in our two regions (HTTP API IDs are random, so they can't be scoped by name)
   statement {
     sid     = "ManageHttpApis"
@@ -179,7 +208,7 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     ]
   }
 
-  # CloudWatch Logs: only ticketrush-dev log groups (Lambda logs + API access logs)
+  # CloudWatch Logs: only ticketrush-dev log groups (Lambda logs, API access logs, Step Functions logs)
   statement {
     sid     = "ManageTicketRushLogGroups"
     actions = ["logs:*"]
@@ -188,6 +217,8 @@ data "aws_iam_policy_document" "jenkins_deploy" {
       "arn:aws:logs:*:${var.account_id}:log-group:/aws/lambda/ticketrush-dev-*:*",
       "arn:aws:logs:*:${var.account_id}:log-group:/aws/apigateway/ticketrush-dev-*",
       "arn:aws:logs:*:${var.account_id}:log-group:/aws/apigateway/ticketrush-dev-*:*",
+      "arn:aws:logs:*:${var.account_id}:log-group:/aws/vendedlogs/states/ticketrush-dev-*",
+      "arn:aws:logs:*:${var.account_id}:log-group:/aws/vendedlogs/states/ticketrush-dev-*:*",
     ]
   }
   # API Gateway's access-log delivery calls these on the caller's behalf; they don't support resource scoping
@@ -225,15 +256,15 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     actions   = ["iam:DeleteRole", "iam:TagRole", "iam:UntagRole", "iam:UpdateRole", "iam:UpdateRoleDescription", "iam:UpdateAssumeRolePolicy"]
     resources = [local.workload_roles]
   }
-  # Hand those roles ONLY to Lambda
+  # Hand those roles ONLY to Lambda (functions) and Step Functions (state machines)
   statement {
-    sid       = "PassWorkloadRolesToLambda"
+    sid       = "PassWorkloadRolesToServices"
     actions   = ["iam:PassRole"]
     resources = [local.workload_roles]
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
-      values   = ["lambda.amazonaws.com"]
+      values   = ["lambda.amazonaws.com", "states.amazonaws.com"]
     }
   }
   # Never allow removing the boundary from a role

@@ -49,7 +49,7 @@ jobs:
       - name: tflint
         run: |
           tflint --init
-          for dir in $TF_DIRS infra/modules/regional-api infra/modules/service-api; do
+          for dir in $TF_DIRS infra/modules/regional-api infra/modules/service-api infra/modules/checkout-saga; do
             tflint --chdir=$dir
           done
 

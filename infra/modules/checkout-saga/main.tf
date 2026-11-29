@@ -1,0 +1,260 @@
+# One region's checkout saga: the checkout-steps and payment Lambdas, the Step Functions workflow
+# that orchestrates them, and the workflow's encrypted execution logs.
+terraform {
+  required_version = ">= 1.11"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 6.0"
+    }
+  }
+}
+
+variable "name" {
+  description = "Saga name prefix, e.g. ticketrush-dev-checkout (functions: <name>-steps, <name>-payment)"
+  type        = string
+}
+
+variable "kms_key_arn" {
+  description = "This region's copy of the multi-Region data key (logs + environment variables)"
+  type        = string
+}
+
+variable "workflow_role_arn" {
+  description = "Role the state machine runs as (may invoke only the saga functions)"
+  type        = string
+}
+
+variable "functions" {
+  description = "The two saga functions: steps (reserve/confirm/release) and payment (charge/refund)"
+  type = map(object({
+    zip_path             = string
+    zip_hash             = string
+    role_arn             = string
+    environment          = map(string)
+    memory_size          = number
+    timeout              = number
+    reserved_concurrency = number
+  }))
+
+  validation {
+    condition     = contains(keys(var.functions), "steps") && contains(keys(var.functions), "payment")
+    error_message = "functions must contain \"steps\" and \"payment\"."
+  }
+}
+
+variable "charge_timeout_seconds" {
+  description = "How long the workflow waits for a charge before treating it as unknown and compensating"
+  type        = number
+  default     = 10
+}
+
+variable "execution_timeout_seconds" {
+  description = "Hard limit for one checkout (must stay below the checkout deadline the holds are extended to)"
+  type        = number
+  default     = 300
+}
+
+resource "aws_cloudwatch_log_group" "fn" {
+  #checkov:skip=CKV_AWS_338:30-day retention for a dev environment (cost); production would keep a year
+  for_each          = var.functions
+  name              = "/aws/lambda/${var.name}-${each.key}"
+  retention_in_days = 30
+  kms_key_id        = var.kms_key_arn
+}
+
+resource "aws_lambda_function" "fn" {
+  #checkov:skip=CKV_AWS_116:Invoked synchronously by Step Functions, which retries and catches errors itself; an async dead-letter queue doesn't apply
+  #checkov:skip=CKV_AWS_117:No VPC needed (DynamoDB is reached over AWS's endpoints); a VPC would add NAT cost and cold-start time
+  #checkov:skip=CKV_AWS_272:Code signing is a hardening item for later
+  for_each                       = var.functions
+  function_name                  = "${var.name}-${each.key}"
+  role                           = each.value.role_arn
+  runtime                        = "nodejs24.x"
+  handler                        = "index.handler"
+  architectures                  = ["arm64"]
+  filename                       = each.value.zip_path
+  source_code_hash               = each.value.zip_hash
+  memory_size                    = each.value.memory_size
+  timeout                        = each.value.timeout
+  reserved_concurrent_executions = each.value.reserved_concurrency
+  kms_key_arn                    = var.kms_key_arn
+
+  environment {
+    variables = each.value.environment
+  }
+
+  tracing_config {
+    mode = "Active"
+  }
+
+  logging_config {
+    log_format = "JSON"
+    log_group  = aws_cloudwatch_log_group.fn[each.key].name
+  }
+}
+
+resource "aws_cloudwatch_log_group" "workflow" {
+  #checkov:skip=CKV_AWS_338:30-day retention for a dev environment (cost); production would keep a year
+  name              = "/aws/vendedlogs/states/${var.name}"
+  retention_in_days = 30
+  kms_key_id        = var.kms_key_arn
+}
+
+locals {
+  steps_arn   = aws_lambda_function.fn["steps"].arn
+  payment_arn = aws_lambda_function.fn["payment"].arn
+
+  # Bad input is never worth retrying
+  never_retry = {
+    ErrorEquals = ["OrderNotFound", "InvalidCheckoutStep", "InvalidPaymentRequest"]
+    MaxAttempts = 0
+  }
+  # AWS hiccups and DynamoDB transaction conflicts: retry with jittered exponential backoff
+  retry_transient = {
+    ErrorEquals     = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "States.TaskFailed"]
+    IntervalSeconds = 1
+    MaxAttempts     = 3
+    BackoffRate     = 2
+    JitterStrategy  = "FULL"
+  }
+  # Giving money back gets more patience
+  retry_refund = merge(local.retry_transient, { MaxAttempts = 6 })
+
+  release_task = {
+    Type     = "Task"
+    Resource = "arn:aws:states:::lambda:invoke"
+    Parameters = {
+      FunctionName = local.steps_arn
+      Payload      = { action = "release", "orderId.$" = "$.orderId", "reason.$" = "$.reason" }
+    }
+    ResultSelector = { "outcome.$" = "$.Payload.outcome" }
+    ResultPath     = "$.release"
+    Retry          = [local.never_retry, local.retry_transient]
+    Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "CompensationFailed" }]
+  }
+
+  definition = {
+    Comment        = "TicketRush checkout saga: reserve -> charge -> confirm, with compensation (release, refund) on every failure path"
+    TimeoutSeconds = var.execution_timeout_seconds
+    StartAt        = "Reserve"
+    States = {
+      Reserve = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = local.steps_arn
+          Payload      = { action = "reserve", "orderId.$" = "$.orderId" }
+        }
+        ResultSelector = { "outcome.$" = "$.Payload.outcome" }
+        ResultPath     = "$.reserve"
+        Retry          = [local.never_retry, local.retry_transient]
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "ReasonReserveError" }]
+        Next           = "Reserved?"
+      }
+      "Reserved?" = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.reserve.outcome", StringEquals = "RESERVED", Next = "Charge" }]
+        Default = "ReasonHoldLost"
+      }
+
+      Charge = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = local.payment_arn
+          Payload      = { action = "charge", "orderId.$" = "$.orderId", "amountCents.$" = "$.amountCents", "cardToken.$" = "$.cardToken" }
+        }
+        TimeoutSeconds = var.charge_timeout_seconds # a timeout is NOT a decline: the outcome is unknown, so compensate with a refund
+        ResultSelector = { "status.$" = "$.Payload.status" }
+        ResultPath     = "$.charge"
+        Retry          = [local.never_retry, local.retry_transient]
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "ReasonPaymentUnknown" }]
+        Next           = "Charged?"
+      }
+      "Charged?" = {
+        Type = "Choice"
+        Choices = [
+          { Variable = "$.charge.status", StringEquals = "CHARGED", Next = "Confirm" },
+          { Variable = "$.charge.status", StringEquals = "DECLINED", Next = "ReasonDeclined" },
+        ]
+        Default = "ReasonPaymentUnknown"
+      }
+
+      Confirm = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = local.steps_arn
+          Payload      = { action = "confirm", "orderId.$" = "$.orderId" }
+        }
+        ResultSelector = { "outcome.$" = "$.Payload.outcome" }
+        ResultPath     = "$.confirm"
+        Retry          = [local.never_retry, local.retry_transient]
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "ReasonConfirmError" }]
+        Next           = "Confirmed?"
+      }
+      "Confirmed?" = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.confirm.outcome", StringEquals = "CONFIRMED", Next = "OrderConfirmed" }]
+        Default = "ReasonSeatLost"
+      }
+
+      # Nothing was charged: just give the seats back
+      ReasonHoldLost     = { Type = "Pass", Result = "hold_lost", ResultPath = "$.reason", Next = "ReleaseSeats" }
+      ReasonReserveError = { Type = "Pass", Result = "reserve_error", ResultPath = "$.reason", Next = "ReleaseSeats" }
+      ReasonDeclined     = { Type = "Pass", Result = "payment_declined", ResultPath = "$.reason", Next = "ReleaseSeats" }
+      ReleaseSeats       = merge(local.release_task, { Next = "OrderFailedCleanly" })
+
+      # Money may have moved: release FIRST (it refuses if the order was actually confirmed), then refund
+      ReasonPaymentUnknown = { Type = "Pass", Result = "payment_error_or_timeout", ResultPath = "$.reason", Next = "ReleaseThenRefund" }
+      ReasonConfirmError   = { Type = "Pass", Result = "confirm_error", ResultPath = "$.reason", Next = "ReleaseThenRefund" }
+      ReasonSeatLost       = { Type = "Pass", Result = "seat_lost_after_charge", ResultPath = "$.reason", Next = "ReleaseThenRefund" }
+      ReleaseThenRefund    = merge(local.release_task, { Next = "SoldAfterAll?" })
+      "SoldAfterAll?" = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.release.outcome", StringEquals = "CONFIRMED", Next = "OrderConfirmed" }]
+        Default = "Refund"
+      }
+      Refund = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = local.payment_arn
+          Payload      = { action = "refund", "orderId.$" = "$.orderId" }
+        }
+        ResultSelector = { "status.$" = "$.Payload.status" }
+        ResultPath     = "$.refund"
+        Retry          = [local.never_retry, local.retry_refund]
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "CompensationFailed" }]
+        Next           = "OrderFailedCleanly"
+      }
+
+      OrderConfirmed     = { Type = "Succeed", Comment = "Seats sold and paid for" }
+      OrderFailedCleanly = { Type = "Succeed", Comment = "Order FAILED, seats released, nothing charged (or refunded/voided)" }
+      CompensationFailed = { Type = "Fail", Error = "CompensationFailed", Cause = "Cleanup failed after retries; needs a human (see the execution history)" }
+    }
+  }
+}
+
+resource "aws_sfn_state_machine" "this" {
+  #checkov:skip=CKV_AWS_285:Logging is on (level ALL) but without execution data, to keep payment details out of logs; full step input/output stays in each execution's history
+  name       = var.name
+  role_arn   = var.workflow_role_arn
+  type       = "STANDARD" # exactly-once steps, long-running, full visual history per order
+  definition = jsonencode(local.definition)
+
+  logging_configuration {
+    log_destination        = "${aws_cloudwatch_log_group.workflow.arn}:*"
+    include_execution_data = false # keep order/payment data out of the logs
+    level                  = "ALL"
+  }
+
+  tracing_configuration {
+    enabled = true
+  }
+}
+
+output "state_machine_arn" {
+  value = aws_sfn_state_machine.this.arn
+}
