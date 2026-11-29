@@ -15,13 +15,13 @@ locals {
       range_key = "seatId"
       ttl       = null
     }
-    # One row per completed or failed order
+    # One row per order: which holds it covers, and PENDING -> CONFIRMED | FAILED
     orders = {
       hash_key  = "orderId"
       range_key = null
       ttl       = null
     }
-    # Remembers each request's idempotency key, so a retried "Pay" click isn't processed twice.
+    # Remembers each request's idempotency key, so a retried click isn't processed twice.
     # Rows delete themselves after 24 h (TTL).
     idempotency = {
       hash_key  = "idempotencyKey"
@@ -34,6 +34,13 @@ locals {
       hash_key  = "eventId"
       range_key = "buyerId"
       ttl       = "expiresAt"
+    }
+    # The mock payment provider's OWN ledger: one decision per order (CHARGED / DECLINED / REFUNDED / VOIDED).
+    # Kept separate from orders, so tests can compare what was charged with what was sold.
+    payments = {
+      hash_key  = "paymentId"
+      range_key = null
+      ttl       = null
     }
   }
 }

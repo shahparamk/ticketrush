@@ -32,6 +32,7 @@ data "aws_iam_policy_document" "kms" {
       values = [
         "arn:aws:logs:*:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/ticketrush-dev-*",
         "arn:aws:logs:*:${data.aws_caller_identity.current.account_id}:log-group:/aws/apigateway/ticketrush-dev-*",
+        "arn:aws:logs:*:${data.aws_caller_identity.current.account_id}:log-group:/aws/vendedlogs/states/ticketrush-dev-*",
       ]
     }
   }

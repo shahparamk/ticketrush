@@ -39,7 +39,7 @@ export interface PaymentLedger {
   transition(paymentId: string, from: PaymentStatus, to: PaymentStatus, nowSeconds: number): Promise<boolean>;
 }
 
-// Bad input is never worth retrying (Step Functions will be told not to retry this error name)
+// Bad input is never worth retrying (Step Functions is told not to retry this error name)
 export class InvalidPaymentRequest extends Error {
   constructor(message: string) {
     super(message);
@@ -48,6 +48,7 @@ export class InvalidPaymentRequest extends Error {
 }
 
 export const TEST_TOKENS = {
+  approve: "tok_approve", // always charged (deterministic happy path for tests)
   decline: "tok_decline", // always declined
   slow: "tok_slow", // answers after a long delay (to test the workflow's timeout)
 } as const;
@@ -95,7 +96,8 @@ export function makeMockPaymentProvider(opts: ProviderOptions) {
 
     if (req.cardToken === TEST_TOKENS.slow) await sleep(slowMs); // a slow bank: the workflow may give up meanwhile
 
-    const declined = req.cardToken === TEST_TOKENS.decline || random() < failureRate;
+    const declined =
+      req.cardToken === TEST_TOKENS.decline || (req.cardToken !== TEST_TOKENS.approve && random() < failureRate);
     const t = now();
     const record: PaymentRecord = declined
       ? {

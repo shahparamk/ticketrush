@@ -117,3 +117,11 @@ test("the Lambda handler routes charge and refund, and rejects unknown actions",
   assert.equal((await handler({ action: "refund", orderId: ORDER })).status, "REFUNDED");
   await assert.rejects(handler({ action: "steal" } as never), { name: "InvalidPaymentRequest" });
 });
+
+
+test("tok_approve is never declined, even when the random roll would decline", async () => {
+  const { provider, rolls } = setup(0.01); // a roll this low declines a normal card
+  const res = await provider.charge({ orderId: ORDER, amountCents: 7500, cardToken: "tok_approve" });
+  assert.equal(res.status, "CHARGED");
+  assert.equal(rolls(), 0); // no dice rolled at all
+});
