@@ -12,7 +12,8 @@
     "test": "node --test \"src/**/*.test.ts\"",
     "build": "node scripts/build.mjs",
     "seed": "node scripts/seed-event.ts",
-    "rush": "node scripts/contention-test.ts"
+    "rush": "node scripts/contention-test.ts",
+    "saga-smoke": "node scripts/saga-smoke.ts"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "3.1168.0",
@@ -20,6 +21,7 @@
     "@aws-sdk/lib-dynamodb": "3.1168.0"
   },
   "devDependencies": {
+    "@aws-sdk/client-sfn": "3.1169.0",
     "@types/aws-lambda": "8.10.164",
     "@types/node": "24.19.2",
     "esbuild": "0.28.2",
