@@ -25,6 +25,7 @@ export interface OrderItem {
   amountCents: number;
   status: OrderStatus;
   failureReason?: string;
+  receiptKey?: string; // set once the receipt is in S3
   checkoutDeadline: number; // epoch seconds
   createdAt: number;
   updatedAt: number;
@@ -42,6 +43,8 @@ export interface CheckoutRepo {
   removeBuyerHolds(order: OrderItem): Promise<void>;
   // PENDING -> FAILED; returns the order's final status (it may already be CONFIRMED or FAILED)
   markFailed(order: OrderItem, reason: string, nowSeconds: number): Promise<OrderStatus>;
+  // Record where the order's receipt lives
+  setReceiptKey(order: OrderItem, key: string): Promise<void>;
 }
 
 export interface CheckoutTables {
@@ -182,6 +185,18 @@ export class DynamoCheckoutRepo implements CheckoutRepo {
       if (!isConditionFailure(err)) throw err;
       return (await this.getOrder(order.orderId))?.status ?? "FAILED"; // already decided earlier
     }
+  }
+
+  async setReceiptKey(order: OrderItem, key: string): Promise<void> {
+    await this.doc.send(
+      new UpdateCommand({
+        TableName: this.tables.orders,
+        Key: { orderId: order.orderId },
+        UpdateExpression: "SET receiptKey = :key",
+        ConditionExpression: "attribute_exists(orderId)",
+        ExpressionAttributeValues: { ":key": key },
+      }),
+    );
   }
 
   // true = committed; false = a condition failed (the answer is "no"); anything else is thrown so the workflow retries

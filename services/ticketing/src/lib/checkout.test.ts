@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { makeCheckoutSteps } from "./checkout.ts";
 import type { CheckoutRepo, OrderItem, OrderSeat, OrderStatus } from "./orders.ts";
+import type { PutResult, ReceiptStore } from "./receipts.ts";
 import type { SeatItem } from "./seats.ts";
 import { makeCheckoutHandler } from "../handlers/checkout.ts";
 
@@ -59,6 +60,19 @@ class FakeCheckoutRepo implements CheckoutRepo {
     o.updatedAt = now;
     return "FAILED";
   }
+  async setReceiptKey(order: OrderItem, key: string) {
+    this.orders.get(order.orderId)!.receiptKey = key;
+  }
+}
+
+// Behaves like an S3 conditional write (If-None-Match: *): the first write wins, later ones are refused
+class FakeReceiptStore implements ReceiptStore {
+  objects = new Map<string, string>();
+  async putIfAbsent(key: string, body: string): Promise<PutResult> {
+    if (this.objects.has(key)) return "ALREADY_EXISTS";
+    this.objects.set(key, body);
+    return "WRITTEN";
+  }
 }
 
 const NOW = 1_000;
@@ -96,8 +110,9 @@ function setup() {
     updatedAt: NOW,
   });
   let clock = NOW;
-  const steps = makeCheckoutSteps(repo, () => clock);
-  return { repo, steps, setClock: (t: number) => (clock = t) };
+  const receipts = new FakeReceiptStore();
+  const steps = makeCheckoutSteps(repo, () => clock, receipts);
+  return { repo, steps, receipts, setClock: (t: number) => (clock = t) };
 }
 
 // Someone else now holds A02 (e.g. the buyer's hold expired and another buyer grabbed it)
@@ -179,16 +194,48 @@ test("release never undoes a sale", async () => {
   assert.equal(repo.orders.get("order-1")?.status, "CONFIRMED");
 });
 
+test("after a sale, the receipt is written to S3 once, and the order points to it", async () => {
+  const { repo, steps, receipts } = setup();
+  await steps.confirm("order-1");
+  assert.equal((await steps.receipt("order-1")).outcome, "RECEIPT_WRITTEN");
+  const key = "receipts/demo/order-1.json";
+  assert.equal(repo.orders.get("order-1")?.receiptKey, key);
+  const receipt = JSON.parse(receipts.objects.get(key) ?? "{}");
+  assert.deepEqual(receipt.seats, ["A01", "A02"]);
+  assert.equal(receipt.amountCents, 15_000);
+  assert.equal(receipt.status, "PAID");
+  // Nothing private in a receipt
+  for (const field of ["buyerId", "cardToken", "holdId"]) assert.equal(JSON.stringify(receipt).includes(field), false, field);
+});
+
+test("a retried receipt step neither overwrites nor fails", async () => {
+  const { steps, receipts, setClock } = setup();
+  await steps.confirm("order-1");
+  await steps.receipt("order-1");
+  const first = receipts.objects.get("receipts/demo/order-1.json");
+  setClock(NOW + 60); // a later retry would produce a different issuedAt
+  assert.equal((await steps.receipt("order-1")).outcome, "RECEIPT_EXISTS");
+  assert.equal(receipts.objects.get("receipts/demo/order-1.json"), first); // the original is untouched
+  assert.equal(receipts.objects.size, 1);
+});
+
+test("no receipt for an order that isn't confirmed", async () => {
+  const { steps, receipts } = setup();
+  assert.equal((await steps.receipt("order-1")).outcome, "NOT_CONFIRMED");
+  assert.equal(receipts.objects.size, 0);
+});
+
 test("an unknown order is OrderNotFound (not worth retrying)", async () => {
   const { steps } = setup();
   await assert.rejects(steps.reserve("nope"), { name: "OrderNotFound" });
 });
 
-test("the Lambda handler routes the three steps and rejects anything else", async () => {
+test("the Lambda handler routes the four steps and rejects anything else", async () => {
   const { steps } = setup();
   const handler = makeCheckoutHandler(steps);
   assert.equal((await handler({ action: "reserve", orderId: "order-1" })).outcome, "RESERVED");
   assert.equal((await handler({ action: "confirm", orderId: "order-1" })).outcome, "CONFIRMED");
+  assert.equal((await handler({ action: "receipt", orderId: "order-1" })).outcome, "RECEIPT_WRITTEN");
   await assert.rejects(handler({ action: "refund", orderId: "order-1" } as never), { name: "InvalidCheckoutStep" });
   await assert.rejects(handler({ action: "reserve" } as never), { name: "InvalidCheckoutStep" });
 });

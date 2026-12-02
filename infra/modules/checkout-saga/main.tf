@@ -1,5 +1,5 @@
 # One region's checkout saga: the checkout-steps and payment Lambdas, the Step Functions workflow
-# that orchestrates them, and the workflow's encrypted execution logs.
+# that orchestrates them, the workflow's encrypted execution logs, and the receipts bucket.
 terraform {
   required_version = ">= 1.11"
   required_providers {
@@ -16,7 +16,7 @@ variable "name" {
 }
 
 variable "kms_key_arn" {
-  description = "This region's copy of the multi-Region data key (logs + environment variables)"
+  description = "This region's copy of the multi-Region data key (logs, environment variables, receipts)"
   type        = string
 }
 
@@ -25,8 +25,13 @@ variable "workflow_role_arn" {
   type        = string
 }
 
+variable "receipts_bucket_name" {
+  description = "Globally unique name for this region's receipts bucket (must start with ticketrush-dev-receipts-)"
+  type        = string
+}
+
 variable "functions" {
-  description = "The two saga functions: steps (reserve/confirm/release) and payment (charge/refund)"
+  description = "The two saga functions: steps (reserve/confirm/release/receipt) and payment (charge/refund)"
   type = map(object({
     zip_path             = string
     zip_hash             = string
@@ -55,6 +60,112 @@ variable "execution_timeout_seconds" {
   default     = 300
 }
 
+# --- Receipts: private, encrypted, TLS-only, versioned, deleted after a year ---
+resource "aws_s3_bucket" "receipts" {
+  #checkov:skip=CKV_AWS_18:Server access logging is a hardening item for later (CloudTrail data events would cover object access)
+  #checkov:skip=CKV_AWS_144:Cross-region replication comes with multi-region failover (Phase 6)
+  #checkov:skip=CKV2_AWS_62:No event notifications needed: the workflow writes receipts, nothing reacts to them
+  bucket = var.receipts_bucket_name
+}
+
+resource "aws_s3_bucket_public_access_block" "receipts" {
+  bucket                  = aws_s3_bucket.receipts.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# ACLs disabled: access is controlled only by IAM and the bucket policy
+resource "aws_s3_bucket_ownership_controls" "receipts" {
+  bucket = aws_s3_bucket.receipts.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_versioning" "receipts" {
+  bucket = aws_s3_bucket.receipts.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "receipts" {
+  bucket = aws_s3_bucket.receipts.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = var.kms_key_arn
+    }
+    bucket_key_enabled = true # one data key per bucket instead of a KMS call per object (cheaper, fewer KMS requests)
+  }
+}
+
+# Receipts are ~300 bytes, so moving them to Standard-IA would cost MORE (IA bills every object as 128 KB):
+# keep them in Standard and simply delete them after a year.
+# Receipts are ~300 bytes, so moving them to Standard-IA would cost MORE (IA bills every object as 128 KB):
+# keep them in Standard and simply delete them after a year.
+resource "aws_s3_bucket_lifecycle_configuration" "receipts" {
+  bucket = aws_s3_bucket.receipts.id
+
+  rule {
+    id     = "expire-receipts"
+    status = "Enabled"
+    filter {
+      prefix = "receipts/"
+    }
+    expiration {
+      days = 365
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 30
+    }
+  }
+
+  # Abandoned multipart uploads are billed but invisible in the object list: clean them up anywhere in the bucket
+  rule {
+    id     = "abort-incomplete-uploads"
+    status = "Enabled"
+    filter {}
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.receipts]
+}
+
+# Refuse any request that isn't over TLS
+data "aws_iam_policy_document" "receipts_tls_only" {
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    resources = [
+      aws_s3_bucket.receipts.arn,
+      "${aws_s3_bucket.receipts.arn}/*",
+    ]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "receipts" {
+  bucket = aws_s3_bucket.receipts.id
+  policy = data.aws_iam_policy_document.receipts_tls_only.json
+
+  depends_on = [aws_s3_bucket_public_access_block.receipts]
+}
+
+# --- The saga functions ---
 resource "aws_cloudwatch_log_group" "fn" {
   #checkov:skip=CKV_AWS_338:30-day retention for a dev environment (cost); production would keep a year
   for_each          = var.functions
@@ -65,7 +176,7 @@ resource "aws_cloudwatch_log_group" "fn" {
 
 resource "aws_lambda_function" "fn" {
   #checkov:skip=CKV_AWS_116:Invoked synchronously by Step Functions, which retries and catches errors itself; an async dead-letter queue doesn't apply
-  #checkov:skip=CKV_AWS_117:No VPC needed (DynamoDB is reached over AWS's endpoints); a VPC would add NAT cost and cold-start time
+  #checkov:skip=CKV_AWS_117:No VPC needed (DynamoDB and S3 are reached over AWS's endpoints); a VPC would add NAT cost and cold-start time
   #checkov:skip=CKV_AWS_272:Code signing is a hardening item for later
   for_each                       = var.functions
   function_name                  = "${var.name}-${each.key}"
@@ -118,8 +229,8 @@ locals {
     BackoffRate     = 2
     JitterStrategy  = "FULL"
   }
-  # Giving money back gets more patience
-  retry_refund = merge(local.retry_transient, { MaxAttempts = 6 })
+  # Giving money back, and writing the receipt of a completed sale, get more patience
+  retry_patient = merge(local.retry_transient, { MaxAttempts = 6 })
 
   release_task = {
     Type     = "Task"
@@ -135,7 +246,7 @@ locals {
   }
 
   definition = {
-    Comment        = "TicketRush checkout saga: reserve -> charge -> confirm, with compensation (release, refund) on every failure path"
+    Comment        = "TicketRush checkout saga: reserve -> charge -> confirm -> receipt, with compensation (release, refund) on every failure path before the sale"
     TimeoutSeconds = var.execution_timeout_seconds
     StartAt        = "Reserve"
     States = {
@@ -196,8 +307,23 @@ locals {
       }
       "Confirmed?" = {
         Type    = "Choice"
-        Choices = [{ Variable = "$.confirm.outcome", StringEquals = "CONFIRMED", Next = "OrderConfirmed" }]
+        Choices = [{ Variable = "$.confirm.outcome", StringEquals = "CONFIRMED", Next = "WriteReceipt" }]
         Default = "ReasonSeatLost"
+      }
+
+      # The sale is done: write the receipt. Retried patiently, NEVER compensated (the buyer paid and owns the seats).
+      WriteReceipt = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::lambda:invoke"
+        Parameters = {
+          FunctionName = local.steps_arn
+          Payload      = { action = "receipt", "orderId.$" = "$.orderId" }
+        }
+        ResultSelector = { "outcome.$" = "$.Payload.outcome" }
+        ResultPath     = "$.receipt"
+        Retry          = [local.never_retry, local.retry_patient]
+        Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "ReceiptFailed" }]
+        Next           = "OrderConfirmed"
       }
 
       # Nothing was charged: just give the seats back
@@ -213,7 +339,7 @@ locals {
       ReleaseThenRefund    = merge(local.release_task, { Next = "SoldAfterAll?" })
       "SoldAfterAll?" = {
         Type    = "Choice"
-        Choices = [{ Variable = "$.release.outcome", StringEquals = "CONFIRMED", Next = "OrderConfirmed" }]
+        Choices = [{ Variable = "$.release.outcome", StringEquals = "CONFIRMED", Next = "WriteReceipt" }]
         Default = "Refund"
       }
       Refund = {
@@ -225,14 +351,15 @@ locals {
         }
         ResultSelector = { "status.$" = "$.Payload.status" }
         ResultPath     = "$.refund"
-        Retry          = [local.never_retry, local.retry_refund]
+        Retry          = [local.never_retry, local.retry_patient]
         Catch          = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "CompensationFailed" }]
         Next           = "OrderFailedCleanly"
       }
 
-      OrderConfirmed     = { Type = "Succeed", Comment = "Seats sold and paid for" }
+      OrderConfirmed     = { Type = "Succeed", Comment = "Seats sold, paid for, receipt written" }
       OrderFailedCleanly = { Type = "Succeed", Comment = "Order FAILED, seats released, nothing charged (or refunded/voided)" }
       CompensationFailed = { Type = "Fail", Error = "CompensationFailed", Cause = "Cleanup failed after retries; needs a human (see the execution history)" }
+      ReceiptFailed      = { Type = "Fail", Error = "ReceiptFailed", Cause = "The order is CONFIRMED and paid; only the receipt is missing. Re-run the receipt step." }
     }
   }
 }
@@ -257,4 +384,8 @@ resource "aws_sfn_state_machine" "this" {
 
 output "state_machine_arn" {
   value = aws_sfn_state_machine.this.arn
+}
+
+output "receipts_bucket" {
+  value = aws_s3_bucket.receipts.bucket
 }

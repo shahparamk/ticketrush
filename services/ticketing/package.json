@@ -18,6 +18,7 @@
   "dependencies": {
     "@aws-sdk/client-dynamodb": "3.1168.0",
     "@aws-sdk/client-kms": "3.1168.0",
+    "@aws-sdk/client-s3": "3.1171.0",
     "@aws-sdk/client-sfn": "3.1169.0",
     "@aws-sdk/lib-dynamodb": "3.1168.0"
   },

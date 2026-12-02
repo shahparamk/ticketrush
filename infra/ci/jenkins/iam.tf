@@ -92,6 +92,12 @@ data "aws_iam_policy_document" "workload_boundary" {
       "arn:aws:events:*:${var.account_id}:event-bus/ticketrush-dev-*",
     ]
   }
+  # Receipts: object reads and writes in our own receipts buckets only (no bucket-level actions)
+  statement {
+    sid       = "OwnReceipts"
+    actions   = ["s3:PutObject", "s3:GetObject"]
+    resources = ["arn:aws:s3:::ticketrush-dev-receipts-*/*"]
+  }
   # A state machine calls our own functions (the checkout steps and the payment provider), nothing else
   statement {
     sid       = "InvokeOwnFunctions"
@@ -129,6 +135,16 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     sid       = "ReadWriteEnvState"
     actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
     resources = ["arn:aws:s3:::${local.state_bucket}/envs/*"]
+  }
+
+  # Receipts buckets: only ticketrush-dev-receipts-* (create, configure, and manage their objects)
+  statement {
+    sid     = "ManageTicketRushReceiptBuckets"
+    actions = ["s3:*"]
+    resources = [
+      "arn:aws:s3:::ticketrush-dev-receipts-*",
+      "arn:aws:s3:::ticketrush-dev-receipts-*/*",
+    ]
   }
 
   # DynamoDB: only the ticketrush-dev-* tables, in any region (Global Tables live in two)

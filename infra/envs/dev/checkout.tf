@@ -1,10 +1,16 @@
-# The checkout saga (Phase 3): checkout-steps + payment Lambdas orchestrated by Step Functions, in both regions.
-# The standby region's checkout API will refuse new orders (3c), exactly like holds.
+# The checkout saga (Phase 3): checkout-steps + payment Lambdas orchestrated by Step Functions, in both regions,
+# plus one private receipts bucket per region. The standby's checkout API refuses new orders, exactly like holds.
 
 locals {
   saga_name = "${local.name}-checkout"
   saga_fns  = toset(["steps", "payment"])
   saga_dist = { steps = "checkout", payment = "payment" } # bundle folder for each function
+
+  # Bucket names are global: the account ID and region make them unique (computed here, never in the repo)
+  saga_receipts_bucket = {
+    primary = "${local.name}-receipts-${var.account_id}-us-east-1"
+    standby = "${local.name}-receipts-${var.account_id}-us-west-2"
+  }
 }
 
 data "archive_file" "saga" {
@@ -55,6 +61,23 @@ data "aws_iam_policy_document" "saga_steps_access" {
       test     = "StringLike"
       variable = "kms:ViaService"
       values   = ["dynamodb.*.amazonaws.com"]
+    }
+  }
+  # Write receipts (object writes under receipts/ only: no reads, no deletes, no bucket settings)
+  statement {
+    sid       = "WriteReceipts"
+    actions   = ["s3:PutObject"]
+    resources = [for b in values(local.saga_receipts_bucket) : "arn:aws:s3:::${b}/receipts/*"]
+  }
+  # The receipts buckets encrypt with our KMS key; writing needs it, but only through S3
+  statement {
+    sid       = "UseKeyThroughS3"
+    actions   = ["kms:GenerateDataKey", "kms:Decrypt"]
+    resources = local.data_key_arns
+    condition {
+      test     = "StringLike"
+      variable = "kms:ViaService"
+      values   = ["s3.*.amazonaws.com"]
     }
   }
 }
@@ -169,11 +192,12 @@ locals {
         timeout              = 10
         reserved_concurrency = 50
         environment = {
-          SEATS_TABLE  = aws_dynamodb_table.this["seats"].name
-          BUYERS_TABLE = aws_dynamodb_table.this["buyers"].name
-          ORDERS_TABLE = aws_dynamodb_table.this["orders"].name
-          REGION_ROLE  = region_role
-          APP_VERSION  = var.app_version
+          SEATS_TABLE     = aws_dynamodb_table.this["seats"].name
+          BUYERS_TABLE    = aws_dynamodb_table.this["buyers"].name
+          ORDERS_TABLE    = aws_dynamodb_table.this["orders"].name
+          RECEIPTS_BUCKET = local.saga_receipts_bucket[region_role] # each region writes to its own bucket
+          REGION_ROLE     = region_role
+          APP_VERSION     = var.app_version
         }
       }
       payment = {
@@ -200,10 +224,11 @@ module "checkout_primary" {
   providers = {
     aws = aws
   }
-  name              = local.saga_name
-  kms_key_arn       = aws_kms_key.data.arn
-  workflow_role_arn = aws_iam_role.saga_workflow.arn
-  functions         = local.saga_functions["primary"]
+  name                 = local.saga_name
+  kms_key_arn          = aws_kms_key.data.arn
+  workflow_role_arn    = aws_iam_role.saga_workflow.arn
+  receipts_bucket_name = local.saga_receipts_bucket["primary"]
+  functions            = local.saga_functions["primary"]
 
   depends_on = [aws_iam_role_policy.saga, aws_iam_role_policy.saga_workflow]
 }
@@ -213,10 +238,11 @@ module "checkout_secondary" {
   providers = {
     aws = aws.secondary
   }
-  name              = local.saga_name
-  kms_key_arn       = aws_kms_replica_key.data.arn
-  workflow_role_arn = aws_iam_role.saga_workflow.arn
-  functions         = local.saga_functions["standby"]
+  name                 = local.saga_name
+  kms_key_arn          = aws_kms_replica_key.data.arn
+  workflow_role_arn    = aws_iam_role.saga_workflow.arn
+  receipts_bucket_name = local.saga_receipts_bucket["standby"]
+  functions            = local.saga_functions["standby"]
 
   depends_on = [aws_iam_role_policy.saga, aws_iam_role_policy.saga_workflow]
 }
@@ -227,4 +253,8 @@ output "checkout_state_machine_primary" {
 
 output "checkout_state_machine_secondary" {
   value = module.checkout_secondary.state_machine_arn
+}
+
+output "receipts_bucket_primary" {
+  value = module.checkout_primary.receipts_bucket
 }
