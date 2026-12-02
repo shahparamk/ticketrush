@@ -83,6 +83,11 @@ pipeline {
               echo "HTTP $got as expected for: $(echo "$*" | sed 's/Bearer [^ ]*/Bearer ***/g')"
             }
 
+            # Prints one field of a JSON response
+            field() {
+              node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const v=JSON.parse(s)[process.argv[1]];process.stdout.write(v===undefined?"":String(v))})' "$1"
+            }
+
             p=$(terraform output -raw ticketing_url_primary)
             s=$(terraform output -raw ticketing_url_secondary)
 
@@ -92,7 +97,8 @@ pipeline {
             check "$s/events/demo-boston/seats" us-west-2 100
 
             # Buyer tokens: issued in the PRIMARY, accepted in BOTH regions (one multi-Region signing key)
-            token=$(curl -fsS -X POST "$p/session" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const b=JSON.parse(s);if(!b.token)process.exit(1);process.stdout.write(b.token)})')
+            token=$(curl -fsS -X POST "$p/session" | field token)
+            if [ -z "$token" ]; then echo "no token"; exit 1; fi
             for base in "$p" "$s"; do
               expect_status 401 "$base/me"                                          # no token: rejected before the authorizer runs
               expect_status 403 -H "Authorization: Bearer not.a.token" "$base/me"  # bad token: rejected by the authorizer
@@ -102,7 +108,7 @@ pipeline {
 
             # Holds: hold J10 in the primary, replay with the same key, a second buyer is refused,
             # the seat shows as held, release it; the standby refuses writes
-            token2=$(curl -fsS -X POST "$p/session" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.parse(s).token)})')
+            token2=$(curl -fsS -X POST "$p/session" | field token)
             key="smoke-$(date +%s)-$$"
             hold="$p/events/demo-boston/seats/J10/hold"
 
@@ -119,6 +125,36 @@ pipeline {
 
             expect_status 200 -X DELETE -H "Authorization: Bearer $token" "$hold"
             expect_status 503 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${key}-s" "$s/events/demo-boston/seats/J10/hold"
+
+            # Checkout through the API: hold J08 + J09, check out with a card that is ALWAYS declined (so the demo
+            # event's seats always come back), poll until the saga finishes, check the seats were released;
+            # another buyer can't see the order; the standby refuses checkouts
+            ckey="smoke-co-$(date +%s)-$$"
+            for seat in J08 J09; do
+              expect_status 201 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${ckey}-$seat" "$p/events/demo-boston/seats/$seat/hold"
+            done
+            orderId=$(curl -fsS -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: $ckey" -H "content-type: application/json" \
+              -d '{"eventId":"demo-boston","seatIds":["J08","J09"],"cardToken":"tok_decline"}' "$p/orders" | field orderId)
+            if [ -z "$orderId" ]; then echo "checkout was not accepted"; exit 1; fi
+            echo "checkout accepted: $orderId"
+
+            final=""
+            for i in $(seq 1 30); do
+              st=$(curl -fsS -H "Authorization: Bearer $token" "$p/orders/$orderId" | field status)
+              if [ "$st" != "PENDING" ]; then final="$st"; break; fi
+              sleep 1
+            done
+            if [ "$final" != "FAILED" ]; then echo "expected the declined order to end FAILED, got ${final:-still PENDING}"; exit 1; fi
+            reason=$(curl -fsS -H "Authorization: Bearer $token" "$p/orders/$orderId" | field failureReason)
+            echo "declined checkout ended FAILED ($reason)"
+
+            back=$(curl -fsS "$p/events/demo-boston/seats" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.parse(s).seats.filter(x=>x.seatId==="J08"||x.seatId==="J09").map(x=>x.status).join(","))})')
+            if [ "$back" != "available,available" ]; then echo "expected J08,J09 available again, got $back"; exit 1; fi
+            echo "seats J08 + J09 were released by the saga"
+
+            expect_status 404 -H "Authorization: Bearer $token2" "$p/orders/$orderId"
+            expect_status 503 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${ckey}-s" -H "content-type: application/json" \
+              -d '{"eventId":"demo-boston","seatIds":["J08"],"cardToken":"tok_decline"}' "$s/orders"
           '''
         }
       }

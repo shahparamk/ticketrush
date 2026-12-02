@@ -3,10 +3,11 @@
 #   session:    issues buyer tokens (KMS Sign) and serves GET /me
 #   authorizer: verifies buyer tokens (KMS GetPublicKey only)
 #   hold:       holds/releases seats (conditional transactions on seats, buyers, idempotency)
+#   orders:     checkout (creates the order, starts the checkout saga) and order status
 
 locals {
   ticketing_name = "${local.name}-ticketing"
-  ticketing_fns  = toset(["read", "session", "authorizer", "hold"])
+  ticketing_fns  = toset(["read", "session", "authorizer", "hold", "orders"])
 
   table_arns = {
     for k, t in aws_dynamodb_table.this : k => "arn:aws:dynamodb:*:${var.account_id}:table/${t.name}"
@@ -18,12 +19,17 @@ locals {
     "POST /events/{eventId}/seats/{seatId}/hold",
     "DELETE /events/{eventId}/seats/{seatId}/hold",
   ]
+  order_routes = [
+    "POST /orders",
+    "GET /orders/{orderId}",
+  ]
 
   ticketing_role_descriptions = {
     read       = "Ticketing read Lambda (both regions): read-only access to events and seats"
     session    = "Ticketing session Lambda (both regions): signs buyer tokens with KMS"
     authorizer = "Ticketing authorizer Lambda (both regions): verifies buyer tokens with the KMS public key"
     hold       = "Ticketing hold Lambda (both regions): conditional writes to seats, buyers and idempotency"
+    orders     = "Ticketing orders Lambda (both regions): creates orders and starts the checkout saga"
   }
 }
 
@@ -124,12 +130,44 @@ data "aws_iam_policy_document" "ticketing_hold_access" {
   }
 }
 
+data "aws_iam_policy_document" "ticketing_orders_access" {
+  # Create orders (only-if-new) and read them back
+  statement {
+    sid       = "Orders"
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+    resources = [local.table_arns["orders"]]
+  }
+  # Check the buyer really holds the seats (read only)
+  statement {
+    sid       = "ReadSeats"
+    actions   = ["dynamodb:GetItem"]
+    resources = [local.table_arns["seats"]]
+  }
+  statement {
+    sid       = "UseKeyThroughDynamoDB"
+    actions   = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
+    resources = local.data_key_arns
+    condition {
+      test     = "StringLike"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.*.amazonaws.com"]
+    }
+  }
+  # Start the checkout saga: these two state machines and nothing else
+  statement {
+    sid       = "StartCheckout"
+    actions   = ["states:StartExecution"]
+    resources = [module.checkout_primary.state_machine_arn, module.checkout_secondary.state_machine_arn]
+  }
+}
+
 locals {
   ticketing_extra_policy = {
     read       = data.aws_iam_policy_document.ticketing_read_access.json
     session    = data.aws_iam_policy_document.ticketing_sign.json
     authorizer = data.aws_iam_policy_document.ticketing_verify.json
     hold       = data.aws_iam_policy_document.ticketing_hold_access.json
+    orders     = data.aws_iam_policy_document.ticketing_orders_access.json
   }
 }
 
@@ -165,9 +203,9 @@ moved {
   to   = aws_iam_role_policy.ticketing["read"]
 }
 
-# The same functions in both regions; only the region role and keys differ.
-# Reserved concurrency is a CEILING, not a cost (Lambda bills per use). Per region the account has
-# 1,000 and AWS keeps at least 100 unreserved: 10 (hello) + 20 + 20 + 400 + 300 = 750 reserved, 250 free.
+# The same functions in both regions; only the region role, keys and state machine differ.
+# Reserved concurrency is a CEILING, not a cost (Lambda bills per use). Per region the account has 1,000 and
+# AWS keeps at least 100 unreserved: 10 (hello) + 20 + 20 + 400 + 300 + 20 (orders) + 100 (saga) = 870, 130 free.
 locals {
   ticketing_functions = {
     for region_role in ["primary", "standby"] : region_role => {
@@ -234,6 +272,24 @@ locals {
           APP_VERSION       = var.app_version
         }
       }
+      orders = {
+        zip_path             = data.archive_file.ticketing["orders"].output_path
+        zip_hash             = data.archive_file.ticketing["orders"].output_base64sha256
+        role_arn             = aws_iam_role.ticketing["orders"].arn
+        routes               = local.order_routes
+        memory_size          = 256
+        timeout              = 10
+        reserved_concurrency = 20
+        environment = {
+          ORDERS_TABLE = aws_dynamodb_table.this["orders"].name
+          SEATS_TABLE  = aws_dynamodb_table.this["seats"].name
+          # Each region starts its OWN workflow (the standby's is used only after a failover)
+          STATE_MACHINE_ARN = region_role == "primary" ? module.checkout_primary.state_machine_arn : module.checkout_secondary.state_machine_arn
+          PRICE_CENTS       = "7500"
+          REGION_ROLE       = region_role # the standby refuses checkouts (503) but still answers order status
+          APP_VERSION       = var.app_version
+        }
+      }
     }
   }
 }
@@ -256,7 +312,7 @@ module "ticketing_primary" {
   kms_key_arn          = aws_kms_key.data.arn
   functions            = local.ticketing_functions["primary"]
   authorizer_function  = "authorizer"
-  protected_routes     = concat(["GET /me"], local.hold_routes)
+  protected_routes     = concat(["GET /me"], local.hold_routes, local.order_routes)
   throttle_rate_limit  = 50
   throttle_burst_limit = 100
   route_throttles      = local.ticketing_route_throttles
@@ -273,7 +329,7 @@ module "ticketing_secondary" {
   kms_key_arn          = aws_kms_replica_key.data.arn
   functions            = local.ticketing_functions["standby"]
   authorizer_function  = "authorizer"
-  protected_routes     = concat(["GET /me"], local.hold_routes)
+  protected_routes     = concat(["GET /me"], local.hold_routes, local.order_routes)
   throttle_rate_limit  = 50
   throttle_burst_limit = 100
   route_throttles      = local.ticketing_route_throttles
