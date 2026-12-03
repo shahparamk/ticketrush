@@ -13,7 +13,8 @@
     "build": "node scripts/build.mjs",
     "seed": "node scripts/seed-event.ts",
     "rush": "node scripts/contention-test.ts",
-    "saga-smoke": "node scripts/saga-smoke.ts"
+    "saga-smoke": "node scripts/saga-smoke.ts",
+    "checkout-rush": "node scripts/checkout-rush.ts"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "3.1168.0",
