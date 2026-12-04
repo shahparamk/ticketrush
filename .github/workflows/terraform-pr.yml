@@ -1,4 +1,4 @@
-name: terraform-pr
+﻿name: terraform-pr
 
 # Runs on EVERY pull request, so the required checks always report
 # (a check that skips itself would block non-infra PRs forever).
@@ -49,7 +49,7 @@ jobs:
       - name: tflint
         run: |
           tflint --init
-          for dir in $TF_DIRS infra/modules/regional-api infra/modules/service-api infra/modules/checkout-saga; do
+          for dir in $TF_DIRS infra/modules/regional-api infra/modules/service-api infra/modules/checkout-saga infra/modules/live-api; do
             tflint --chdir=$dir
           done
 

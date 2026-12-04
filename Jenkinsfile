@@ -155,6 +155,10 @@ pipeline {
             expect_status 404 -H "Authorization: Bearer $token2" "$p/orders/$orderId"
             expect_status 503 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${ckey}-s" -H "content-type: application/json" \
               -d '{"eventId":"demo-boston","seatIds":["J08"],"cardToken":"tok_decline"}' "$s/orders"
+
+            # Live seat map: both regions accept a WebSocket for a valid event and refuse an invalid one
+            node ../../../services/ticketing/scripts/ws-check.ts "$(terraform output -raw live_url_primary)" demo-boston
+            node ../../../services/ticketing/scripts/ws-check.ts "$(terraform output -raw live_url_secondary)" demo-boston
           '''
         }
       }
