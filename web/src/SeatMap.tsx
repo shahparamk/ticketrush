@@ -9,40 +9,55 @@ export interface SeatView {
   display: SeatDisplay;
 }
 
-const LABEL: Record<SeatDisplay, string> = {
-  available: "available",
-  held: "held by someone else",
+const DESCRIBE: Record<SeatDisplay, string> = {
+  available: "open, select to hold it",
+  held: "someone else is holding it",
   sold: "sold",
-  mine: "held by you (click to release)",
+  mine: "yours, select to release it",
 };
 
-export function SeatMap({ seats, busy, onSeat }: { seats: SeatView[]; busy: Set<string>; onSeat: (seat: SeatView) => void }) {
+export function SeatMap({
+  seats,
+  busy,
+  flash,
+  onSeat,
+}: {
+  seats: SeatView[];
+  busy: Set<string>;
+  flash: Set<string>;
+  onSeat: (seat: SeatView) => void;
+}) {
   const rows = new Map<string, SeatView[]>();
   for (const s of seats) rows.set(s.row, [...(rows.get(s.row) ?? []), s]);
 
   return (
-    <div className="rows">
+    <div className="rows" role="group" aria-label="Seats, facing the stage">
       {[...rows]
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([row, list]) => (
-          <div className="row" key={row}>
-            <span className="row-label">{row}</span>
-            {list
-              .sort((a, b) => a.number - b.number)
-              .map((s) => (
-                <button
-                  key={s.seatId}
-                  className={`seat ${s.display}${busy.has(s.seatId) ? " busy" : ""}`}
-                  disabled={s.display === "held" || s.display === "sold"}
-                  title={`${s.seatId}: ${LABEL[s.display]}`}
-                  aria-label={`Seat ${s.seatId}, ${LABEL[s.display]}`}
-                  onClick={() => onSeat(s)}
-                >
-                  {s.number}
-                </button>
+        .map(([row, list]) => {
+          const sorted = [...list].sort((a, b) => a.number - b.number);
+          const aisleAt = Math.ceil(sorted.length / 2); // a centre aisle, like a real hall
+          return (
+            <div className="row" key={row}>
+              <span className="row-label" aria-hidden="true">{row}</span>
+              {sorted.map((s, i) => (
+                <span key={s.seatId} className="seat-slot">
+                  {i === aisleAt && <span className="aisle" aria-hidden="true" />}
+                  <button
+                    className={`seat ${s.display}${busy.has(s.seatId) ? " busy" : ""}${flash.has(s.seatId) ? " flash" : ""}`}
+                    disabled={s.display === "held" || s.display === "sold"}
+                    aria-label={`Row ${s.row}, seat ${s.number}, ${DESCRIBE[s.display]}`}
+                    title={`Row ${s.row}, seat ${s.number}`}
+                    onClick={() => onSeat(s)}
+                  >
+                    {s.number}
+                  </button>
+                </span>
               ))}
-          </div>
-        ))}
+              <span className="row-label" aria-hidden="true">{row}</span>
+            </div>
+          );
+        })}
     </div>
   );
 }
@@ -50,10 +65,10 @@ export function SeatMap({ seats, busy, onSeat }: { seats: SeatView[]; busy: Set<
 export function Legend() {
   return (
     <div className="legend">
-      <span><i className="seat-key available" /> Available</span>
-      <span><i className="seat-key mine" /> Yours</span>
-      <span><i className="seat-key held" /> Held</span>
-      <span><i className="seat-key sold" /> Sold</span>
+      <span><i className="key available" /> Open</span>
+      <span><i className="key mine" /> Yours</span>
+      <span><i className="key held" /> Someone has it</span>
+      <span><i className="key sold" /> Sold</span>
     </div>
   );
 }
