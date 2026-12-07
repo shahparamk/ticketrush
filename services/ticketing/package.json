@@ -17,6 +17,7 @@
     "checkout-rush": "node scripts/checkout-rush.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-apigatewaymanagementapi": "3.1175.0",
     "@aws-sdk/client-dynamodb": "3.1168.0",
     "@aws-sdk/client-kms": "3.1168.0",
     "@aws-sdk/client-s3": "3.1171.0",

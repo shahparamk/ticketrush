@@ -1,5 +1,5 @@
-# One region's live seat-map connection layer: a WebSocket API ($connect / $disconnect / $default),
-# the Lambda behind it, and a per-region connections table (connections exist only in the region they opened in).
+# One region's live seat map: a WebSocket API ($connect / $disconnect / $default), the Lambda behind it,
+# a per-region connections table, and the broadcaster that pushes this region's seat changes to viewers.
 terraform {
   required_version = ">= 1.11"
   required_providers {
@@ -11,7 +11,12 @@ terraform {
 }
 
 variable "name" {
-  description = "Name prefix, e.g. ticketrush-dev-live (API: <name>-api, function: <name>)"
+  description = "Name prefix, e.g. ticketrush-dev-live (API: <name>-api, functions: <name>, <name-prefix>-broadcast)"
+  type        = string
+}
+
+variable "broadcast_name" {
+  description = "Broadcaster function name, e.g. ticketrush-dev-broadcast"
   type        = string
 }
 
@@ -25,8 +30,24 @@ variable "kms_key_arn" {
   type        = string
 }
 
+variable "seats_stream_arn" {
+  description = "This region's seats table stream (the primary table's, or the replica's)"
+  type        = string
+}
+
 variable "function" {
   description = "The live Lambda (connect / disconnect / keep-alive)"
+  type = object({
+    zip_path             = string
+    zip_hash             = string
+    role_arn             = string
+    environment          = map(string)
+    reserved_concurrency = number
+  })
+}
+
+variable "broadcaster" {
+  description = "The broadcaster Lambda (seats stream -> push to viewers); WS_ENDPOINT is added here"
   type = object({
     zip_path             = string
     zip_hash             = string
@@ -83,7 +104,7 @@ resource "aws_dynamodb_table" "connections" {
   }
 }
 
-# --- The Lambda ---
+# --- The connect / disconnect Lambda ---
 resource "aws_cloudwatch_log_group" "fn" {
   #checkov:skip=CKV_AWS_338:30-day retention for a dev environment (cost); production would keep a year
   name              = "/aws/lambda/${var.name}"
@@ -165,13 +186,74 @@ resource "aws_lambda_permission" "api" {
   source_arn    = "${aws_apigatewayv2_api.this.execution_arn}/*/*"
 }
 
+# --- The broadcaster: this region's seats stream -> push to this region's viewers ---
+locals {
+  # The @connections API is reached over HTTPS at the same host and stage as the wss:// URL
+  ws_endpoint = replace(aws_apigatewayv2_stage.dev.invoke_url, "wss://", "https://")
+}
+
+resource "aws_cloudwatch_log_group" "broadcast" {
+  #checkov:skip=CKV_AWS_338:30-day retention for a dev environment (cost); production would keep a year
+  name              = "/aws/lambda/${var.broadcast_name}"
+  retention_in_days = 30
+  kms_key_id        = var.kms_key_arn
+}
+
+resource "aws_lambda_function" "broadcast" {
+  #checkov:skip=CKV_AWS_116:Invoked by a stream event source mapping, which retries and splits failing batches itself; an async dead-letter queue doesn't apply
+  #checkov:skip=CKV_AWS_117:No VPC needed (DynamoDB and API Gateway are reached over AWS's endpoints); a VPC would add NAT cost and cold-start time
+  #checkov:skip=CKV_AWS_272:Code signing is a hardening item for later
+  function_name                  = var.broadcast_name
+  role                           = var.broadcaster.role_arn
+  runtime                        = "nodejs24.x"
+  handler                        = "index.handler"
+  architectures                  = ["arm64"]
+  filename                       = var.broadcaster.zip_path
+  source_code_hash               = var.broadcaster.zip_hash
+  memory_size                    = 256
+  timeout                        = 30
+  reserved_concurrent_executions = var.broadcaster.reserved_concurrency
+  kms_key_arn                    = var.kms_key_arn
+
+  environment {
+    variables = merge(var.broadcaster.environment, { WS_ENDPOINT = local.ws_endpoint })
+  }
+
+  tracing_config {
+    mode = "Active"
+  }
+
+  logging_config {
+    log_format = "JSON"
+    log_group  = aws_cloudwatch_log_group.broadcast.name
+  }
+}
+
+resource "aws_lambda_event_source_mapping" "seats" {
+  event_source_arn                   = var.seats_stream_arn
+  function_name                      = aws_lambda_function.broadcast.arn
+  starting_position                  = "LATEST"
+  batch_size                         = 100
+  maximum_batching_window_in_seconds = 0 # no extra wait: the stream is polled several times a second anyway
+  maximum_retry_attempts             = 2 # a failing batch is retried, then split in half to isolate a bad record
+  bisect_batch_on_function_error     = true
+  maximum_record_age_in_seconds      = 60 # a seat update older than a minute is worse than none (browsers reload the map)
+
+  # Only inserts and updates can change what a viewer sees; the code then keeps only real status changes
+  filter_criteria {
+    filter {
+      pattern = jsonencode({ eventName = ["INSERT", "MODIFY"] })
+    }
+  }
+}
+
 output "url" {
   description = "wss:// URL browsers connect to (add ?eventId=...)"
   value       = aws_apigatewayv2_stage.dev.invoke_url
 }
 
 output "execution_arn" {
-  description = "For the broadcaster's execute-api:ManageConnections permission (4b)"
+  description = "For the broadcaster's execute-api:ManageConnections permission"
   value       = aws_apigatewayv2_api.this.execution_arn
 }
 
