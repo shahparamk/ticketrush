@@ -159,6 +159,9 @@ pipeline {
             # Live seat map: both regions accept a WebSocket for a valid event and refuse an invalid one
             node ../../../services/ticketing/scripts/ws-check.ts "$(terraform output -raw live_url_primary)" demo-boston
             node ../../../services/ticketing/scripts/ws-check.ts "$(terraform output -raw live_url_secondary)" demo-boston
+
+            # Seat changes reach viewers in BOTH regions: hold J07 in the primary, watch it arrive live on both sockets
+            node ../../../services/ticketing/scripts/live-check.ts "$p" "$(terraform output -raw live_url_primary)" "$(terraform output -raw live_url_secondary)" demo-boston J07
           '''
         }
       }

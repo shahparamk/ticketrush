@@ -98,6 +98,13 @@ data "aws_iam_policy_document" "workload_boundary" {
     actions   = ["s3:PutObject", "s3:GetObject"]
     resources = ["arn:aws:s3:::ticketrush-dev-receipts-*/*"]
   }
+  # Live seat map: push messages to connected browsers, on the dev stage's @connections path only.
+  # (API IDs are random, so the boundary can't name them; the broadcaster's own role names the exact APIs.)
+  statement {
+    sid       = "PushToOwnConnections"
+    actions   = ["execute-api:ManageConnections"]
+    resources = ["arn:aws:execute-api:*:${var.account_id}:*/dev/POST/@connections/*"]
+  }
   # A state machine calls our own functions (the checkout steps and the payment provider), nothing else
   statement {
     sid       = "InvokeOwnFunctions"
@@ -192,6 +199,23 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     actions   = ["lambda:*"]
     resources = ["arn:aws:lambda:*:${var.account_id}:function:ticketrush-dev-*"]
   }
+  # Stream -> Lambda links (event source mappings): only for ticketrush-dev-* functions.
+  # Their ARNs are random IDs, so access is scoped by the function they point at.
+  statement {
+    sid       = "ManageTicketRushEventSourceMappings"
+    actions   = ["lambda:CreateEventSourceMapping", "lambda:UpdateEventSourceMapping", "lambda:DeleteEventSourceMapping"]
+    resources = ["*"]
+    condition {
+      test     = "ArnLike"
+      variable = "lambda:FunctionArn"
+      values   = ["arn:aws:lambda:*:${var.account_id}:function:ticketrush-dev-*"]
+    }
+  }
+  statement {
+    sid       = "TagTicketRushEventSourceMappings"
+    actions   = ["lambda:TagResource", "lambda:UntagResource"]
+    resources = ["arn:aws:lambda:*:${var.account_id}:event-source-mapping:*"]
+  }
 
   # Step Functions: only ticketrush-dev-* state machines (and their versions and executions)
   statement {
@@ -210,7 +234,7 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     resources = ["*"]
   }
 
-  # API Gateway HTTP APIs, only in our two regions (HTTP API IDs are random, so they can't be scoped by name)
+  # API Gateway HTTP and WebSocket APIs, only in our two regions (API IDs are random, so they can't be scoped by name)
   statement {
     sid     = "ManageHttpApis"
     actions = ["apigateway:GET", "apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE", "apigateway:TagResource", "apigateway:UntagResource"]
