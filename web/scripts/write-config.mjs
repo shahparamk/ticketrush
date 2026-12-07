@@ -8,6 +8,13 @@ if (!apiUrl?.startsWith("https://") || !wsUrl?.startsWith("wss://")) {
   process.exit(1);
 }
 mkdirSync(new URL("../public/", import.meta.url), { recursive: true });
-const config = { apiUrl: apiUrl.replace(/\/$/, ""), wsUrl, eventId, eventName: "Demo night, Boston" };
+const config = {
+  apiUrl: apiUrl.replace(/\/$/, ""),
+  wsUrl,
+  eventId,
+  eventName: "Demo night",
+  venue: "Harbor Hall, Boston",
+  date: "Saturday 19 December 2026, doors at 7 pm",
+};
 writeFileSync(new URL("../public/config.json", import.meta.url), JSON.stringify(config, null, 2) + "\n");
 console.log("wrote public/config.json:", config);

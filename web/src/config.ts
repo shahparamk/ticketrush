@@ -4,6 +4,8 @@ export interface AppConfig {
   wsUrl?: string;
   eventId: string;
   eventName?: string;
+  venue?: string;
+  date?: string;
 }
 
 export async function loadConfig(): Promise<AppConfig> {
