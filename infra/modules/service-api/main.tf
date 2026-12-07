@@ -1,5 +1,5 @@
 # One region's API for a service: an HTTP API plus any number of Lambda functions, each with its own routes,
-# and an optional Lambda authorizer for protected routes.
+# an optional Lambda authorizer for protected routes, and CORS for the buyer site.
 # Used once per region by envs/dev, so both regions are always identical.
 terraform {
   required_version = ">= 1.11"
@@ -71,6 +71,17 @@ variable "route_throttles" {
   default = {}
 }
 
+variable "cors_allowed_origins" {
+  description = "Browser origins allowed to call this API (empty = no CORS); never \"*\""
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = !contains(var.cors_allowed_origins, "*")
+    error_message = "List the exact origins; \"*\" would let any website call the API from a visitor's browser."
+  }
+}
+
 locals {
   # One entry per (function, route) pair, keyed by the route itself (e.g. "GET /events/{eventId}")
   routes = merge([
@@ -130,6 +141,20 @@ resource "aws_cloudwatch_log_group" "api" {
 resource "aws_apigatewayv2_api" "this" {
   name          = "${var.name}-api"
   protocol_type = "HTTP"
+
+  # Browsers on these origins may call the API. API Gateway answers the OPTIONS preflight itself,
+  # so preflights never reach a Lambda or the authorizer.
+  dynamic "cors_configuration" {
+    for_each = length(var.cors_allowed_origins) == 0 ? [] : [1]
+    content {
+      allow_origins     = var.cors_allowed_origins
+      allow_methods     = ["GET", "POST", "DELETE", "OPTIONS"]
+      allow_headers     = ["authorization", "content-type", "idempotency-key"]
+      expose_headers    = ["idempotent-replayed"]
+      allow_credentials = false # tokens travel in the Authorization header, never in cookies
+      max_age           = 3600  # browsers may reuse a preflight answer for an hour
+    }
+  }
 }
 
 resource "aws_apigatewayv2_integration" "fn" {

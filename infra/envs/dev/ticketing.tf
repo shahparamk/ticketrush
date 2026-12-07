@@ -5,6 +5,11 @@
 #   hold:       holds/releases seats (conditional transactions on seats, buyers, idempotency)
 #   orders:     checkout (creates the order, starts the checkout saga) and order status
 
+# Origins allowed to call the API from a browser: the buyer site, and the local dev server (dev only)
+locals {
+  site_origins = ["https://tickets.paramshah.tech", "http://localhost:5173"]
+}
+
 locals {
   ticketing_name = "${local.name}-ticketing"
   ticketing_fns  = toset(["read", "session", "authorizer", "hold", "orders"])
@@ -316,6 +321,7 @@ module "ticketing_primary" {
   throttle_rate_limit  = 50
   throttle_burst_limit = 100
   route_throttles      = local.ticketing_route_throttles
+  cors_allowed_origins = local.site_origins
 
   depends_on = [aws_iam_role_policy.ticketing]
 }
@@ -333,6 +339,7 @@ module "ticketing_secondary" {
   throttle_rate_limit  = 50
   throttle_burst_limit = 100
   route_throttles      = local.ticketing_route_throttles
+  cors_allowed_origins = local.site_origins
 
   depends_on = [aws_iam_role_policy.ticketing]
 }
