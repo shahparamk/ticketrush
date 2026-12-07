@@ -6,6 +6,7 @@ locals {
     "us-east-1" = regex("^wss://([^.]+)", module.live_primary.url)[0]
     "us-west-2" = regex("^wss://([^.]+)", module.live_secondary.url)[0]
   }
+  site_metric = ["AWS/CloudFront", "DistributionId", aws_cloudfront_distribution.site.id, "Region", "Global"]
 }
 
 resource "aws_cloudwatch_dashboard" "live" {
@@ -19,7 +20,7 @@ resource "aws_cloudwatch_dashboard" "live" {
         width  = 24
         height = 2
         properties = {
-          markdown = "## Live seat map and buyer site\nEach region: seats table stream, then the broadcaster, then the browsers watching over WebSockets. **Stream lag** is how far behind real time viewers are; under a second is normal."
+          markdown = "## Live seat map and buyer site\nEach region: seats table stream, then the broadcaster, then the browsers watching over WebSockets. **Stream lag** is how far behind real time viewers are; about a second is normal (measured peaks of 1.4 s)."
         }
       },
       {
@@ -48,7 +49,8 @@ resource "aws_cloudwatch_dashboard" "live" {
           title  = "Seat updates pushed to viewers per minute (us-east-1)"
           region = "us-east-1"
           view   = "timeSeries"
-          query  = "SOURCE '/aws/lambda/${local.broadcast_name}' | filter msg = \"broadcast\" | stats sum(sent) as delivered, sum(gone) as viewers_left, sum(failed) as failed by bin(1m)"
+          # Lambda's JSON log format puts our log line inside the "message" string, so its fields are parsed out of it
+          query = "SOURCE '/aws/lambda/${local.broadcast_name}' | filter message like /\"msg\":\"broadcast\"/ | parse message /\"sent\":(?<sent>\\d+),\"gone\":(?<gone>\\d+),\"failed\":(?<failed>\\d+)/ | stats sum(sent) as delivered, sum(gone) as viewers_left, sum(failed) as failed_pushes by bin(1m)"
         }
       },
       {
@@ -78,6 +80,7 @@ resource "aws_cloudwatch_dashboard" "live" {
           region = "us-east-1"
           stat   = "Sum"
           period = 60
+          # concat, not flatten: flatten would break each metric row apart too
           metrics = concat(
             [for r in local.live_regions : ["AWS/Lambda", "Invocations", "FunctionName", local.broadcast_name, { region = r, label = "invocations (${r})" }]],
             [for r in local.live_regions : ["AWS/Lambda", "Errors", "FunctionName", local.broadcast_name, { region = r, label = "errors (${r})" }]],
@@ -111,7 +114,7 @@ resource "aws_cloudwatch_dashboard" "live" {
           region  = "us-east-1" # CloudFront metrics live in us-east-1
           stat    = "Sum"
           period  = 300
-          metrics = [["AWS/CloudFront", "Requests", "DistributionId", aws_cloudfront_distribution.site.id, "Region", "Global", { label = "requests" }]]
+          metrics = [[local.site_metric[0], "Requests", local.site_metric[1], local.site_metric[2], local.site_metric[3], local.site_metric[4], { label = "requests" }]]
         }
       },
       {
@@ -121,14 +124,18 @@ resource "aws_cloudwatch_dashboard" "live" {
         width  = 12
         height = 6
         properties = {
-          title  = "Buyer site error rates (%)"
+          title  = "Buyer site errors: responses per 5 min (left), rates (right)"
           view   = "timeSeries"
           region = "us-east-1"
-          stat   = "Average"
           period = 300
+          # CloudFront's free metrics have no error COUNTS, so they're requests x rate / 100.
+          # At low traffic a rate alone misleads: 1 error out of 2 requests is "50%".
           metrics = [
-            ["AWS/CloudFront", "4xxErrorRate", "DistributionId", aws_cloudfront_distribution.site.id, "Region", "Global", { label = "4xx" }],
-            ["AWS/CloudFront", "5xxErrorRate", "DistributionId", aws_cloudfront_distribution.site.id, "Region", "Global", { label = "5xx" }],
+            [{ expression = "m1 * m2 / 100", label = "4xx responses", id = "e1" }],
+            [{ expression = "m1 * m3 / 100", label = "5xx responses", id = "e2" }],
+            [local.site_metric[0], "Requests", local.site_metric[1], local.site_metric[2], local.site_metric[3], local.site_metric[4], { id = "m1", stat = "Sum", visible = false }],
+            [local.site_metric[0], "4xxErrorRate", local.site_metric[1], local.site_metric[2], local.site_metric[3], local.site_metric[4], { id = "m2", stat = "Average", label = "4xx rate (%)", yAxis = "right" }],
+            [local.site_metric[0], "5xxErrorRate", local.site_metric[1], local.site_metric[2], local.site_metric[3], local.site_metric[4], { id = "m3", stat = "Average", label = "5xx rate (%)", yAxis = "right" }],
           ]
         }
       },
