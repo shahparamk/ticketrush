@@ -78,10 +78,10 @@ resource "aws_cloudwatch_dashboard" "live" {
           region = "us-east-1"
           stat   = "Sum"
           period = 60
-          metrics = flatten([for r in local.live_regions : [
-            ["AWS/Lambda", "Invocations", "FunctionName", local.broadcast_name, { region = r, label = "invocations (${r})" }],
-            ["AWS/Lambda", "Errors", "FunctionName", local.broadcast_name, { region = r, label = "errors (${r})" }],
-          ]])
+          metrics = concat(
+            [for r in local.live_regions : ["AWS/Lambda", "Invocations", "FunctionName", local.broadcast_name, { region = r, label = "invocations (${r})" }]],
+            [for r in local.live_regions : ["AWS/Lambda", "Errors", "FunctionName", local.broadcast_name, { region = r, label = "errors (${r})" }]],
+          )
         }
       },
       {
