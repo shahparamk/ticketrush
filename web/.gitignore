@@ -1,0 +1,4 @@
+node_modules/
+dist/
+# written per environment (locally by npm run config, on deploy by Jenkins)
+public/config.json
