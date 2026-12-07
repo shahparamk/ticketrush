@@ -46,9 +46,15 @@ resource "aws_iam_role_policy_attachment" "readonly" {
   policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
 }
 
+# The public domain's hosted zone (shared with other projects: Jenkins may touch ONE name in it)
+data "aws_route53_zone" "site" {
+  name = "paramshah.tech"
+}
+
 locals {
   state_bucket   = "ticketrush-tfstate-${var.account_id}"
   workload_roles = "arn:aws:iam::${var.account_id}:role/ticketrush-dev-*"
+  site_domain    = "tickets.paramshah.tech"
 }
 
 # --- The permissions boundary: the MOST any workload role (a Lambda's or a state machine's) can ever do ---
@@ -314,6 +320,64 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     actions   = ["iam:DeleteRolePermissionsBoundary"]
     resources = ["*"]
   }
+
+  # --- The buyer site (tickets.paramshah.tech): private S3 bucket + CloudFront + certificate + one DNS name ---
+  statement {
+    sid     = "ManageTicketRushSiteBucket"
+    actions = ["s3:*"]
+    resources = [
+      "arn:aws:s3:::ticketrush-dev-site-*",
+      "arn:aws:s3:::ticketrush-dev-site-*/*",
+    ]
+  }
+  # CloudFront IDs are random and the service is global, so these resource types can't be scoped by name;
+  # this account has no other distributions (checked before granting this)
+  statement {
+    sid     = "ManageTicketRushSiteCdn"
+    actions = ["cloudfront:*"]
+    resources = [
+      "arn:aws:cloudfront::${var.account_id}:distribution/*",
+      "arn:aws:cloudfront::${var.account_id}:origin-access-control/*",
+      "arn:aws:cloudfront::${var.account_id}:response-headers-policy/*",
+    ]
+  }
+  # Certificates: may only be REQUESTED for the site's own name
+  statement {
+    sid       = "RequestTicketRushSiteCertificate"
+    actions   = ["acm:RequestCertificate"]
+    resources = ["*"]
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "acm:DomainNames"
+      values   = [local.site_domain]
+    }
+  }
+  statement {
+    sid       = "MaintainTicketRushSiteCertificate"
+    actions   = ["acm:AddTagsToCertificate", "acm:RemoveTagsFromCertificate", "acm:DeleteCertificate"]
+    resources = ["arn:aws:acm:us-east-1:${var.account_id}:certificate/*"]
+  }
+  # DNS: in the shared zone, ONLY the site's own name and its certificate-validation records, ONLY A / AAAA / CNAME
+  statement {
+    sid       = "ManageTicketRushSiteDnsRecords"
+    actions   = ["route53:ChangeResourceRecordSets"]
+    resources = ["arn:aws:route53:::hostedzone/${data.aws_route53_zone.site.zone_id}"]
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "route53:ChangeResourceRecordSetsNormalizedRecordNames"
+      values   = [local.site_domain, "_*.${local.site_domain}"]
+    }
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "route53:ChangeResourceRecordSetsRecordTypes"
+      values   = ["A", "AAAA", "CNAME"]
+    }
+  }
+  statement {
+    sid       = "TicketRushSiteDnsChangeStatus"
+    actions   = ["route53:GetChange"]
+    resources = ["arn:aws:route53:::change/*"]
+  }
 }
 
 resource "aws_iam_role_policy" "jenkins_deploy" {
@@ -329,4 +393,8 @@ resource "aws_iam_instance_profile" "jenkins" {
 
 output "workload_boundary_arn" {
   value = aws_iam_policy.workload_boundary.arn
+}
+
+output "site_zone_id" {
+  value = data.aws_route53_zone.site.zone_id
 }

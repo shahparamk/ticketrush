@@ -1,7 +1,7 @@
 // TicketRush deploy pipeline.
 // Runs on throwaway Docker agents using the Jenkins instance role (no keys anywhere).
-//   Any branch: build + test every service, terraform plan (dev)
-//   main only:  plan -> manual approval -> apply the exact saved plan -> smoke-test both regions
+//   Any branch: build + test every service and the buyer site, terraform plan (dev)
+//   main only:  plan -> manual approval -> apply the exact saved plan -> deploy the site -> smoke-test both regions
 pipeline {
   agent none // each stage picks its own agent, so nothing is held open while waiting for approval
 
@@ -28,13 +28,15 @@ pipeline {
             echo "=== $svc"
             (cd "$svc" && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build)
           done
+          echo "=== web/"
+          (cd web && npm ci --no-audit --no-fund && npm run build)
         '''
         dir(env.TF_DIR) {
           script { tfInit() }
           sh "terraform plan -input=false -lock-timeout=60s -var app_version=${env.GIT_COMMIT.take(7)} -out=tfplan"
         }
-        // The apply must use the SAME bundles the plan was made from
-        stash name: 'plan', includes: "${env.TF_DIR}/tfplan,services/*/dist/**"
+        // The apply must use the SAME bundles (and the same site build) the plan was made from
+        stash name: 'plan', includes: "${env.TF_DIR}/tfplan,services/*/dist/**,web/dist/**"
       }
     }
 
@@ -58,6 +60,44 @@ pipeline {
         dir(env.TF_DIR) {
           script { tfInit() }
           sh 'terraform apply -input=false -lock-timeout=60s tfplan'
+
+          // The buyer site: its config comes from the Terraform outputs, so it always points at the real APIs
+          sh '''
+            set -eu
+            set +x
+            site=../../../web/dist
+            bucket=$(terraform output -raw site_bucket)
+            dist=$(terraform output -raw site_distribution_id)
+            url=$(terraform output -raw site_url)
+            api=$(terraform output -raw ticketing_url_primary)
+            ws=$(terraform output -raw live_url_primary)
+
+            printf '{"apiUrl":"%s","wsUrl":"%s","eventId":"demo-boston","eventName":"Demo night","venue":"Harbor Hall, Boston","date":"Saturday 19 December 2026, doors at 7 pm"}\\n' "$api" "$ws" > "$site/config.json"
+
+            # Hashed build files never change, so they're cached for a year; index.html and config.json never are
+            aws s3 sync "$site/assets" "s3://$bucket/assets" --only-show-errors --cache-control "public,max-age=31536000,immutable"
+            aws s3 sync "$site" "s3://$bucket" --only-show-errors --exclude "assets/*" --delete --cache-control "no-cache"
+            aws cloudfront create-invalidation --distribution-id "$dist" --paths "/" "/index.html" "/config.json" --query "Invalidation.Id" --output text
+            echo "site files uploaded to $bucket"
+
+            # The live site answers over HTTPS (a brand-new DNS name can take a minute to resolve)
+            code=000
+            for i in $(seq 1 30); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' "$url/" || true)
+              if [ "$code" = "200" ]; then break; fi
+              sleep 10
+            done
+            if [ "$code" != "200" ]; then echo "expected HTTP 200 from $url, got $code"; exit 1; fi
+            curl -fsS "$url/" | grep -q '<div id="root">' || { echo "the page is not the buyer site"; exit 1; }
+            served=$(curl -fsS "$url/config.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).apiUrl))')
+            if [ "$served" != "$api" ]; then echo "config.json points at $served, expected $api"; exit 1; fi
+            headers=$(curl -fsSI "$url/")
+            for h in content-security-policy strict-transport-security x-frame-options x-content-type-options; do
+              echo "$headers" | grep -qi "^$h:" || { echo "missing security header: $h"; exit 1; }
+            done
+            echo "SITE CHECK: PASS ($url serves the buyer site, its config and its security headers)"
+          '''
+
           sh '''
             set -eu
             set +x # don't echo every command: keeps the log readable (and never prints the token)
