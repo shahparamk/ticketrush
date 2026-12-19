@@ -1,5 +1,6 @@
 # The waiting room (Phase 5a). A flash sale's burst lines up here instead of hitting the hold API:
-#   POST /events/{id}/queue  -> API Gateway sends it straight to SQS (no Lambda, so a burst costs no concurrency)
+#   POST /events/{id}/queue  -> API Gateway sends it straight to SQS (no Lambda, so a burst costs no concurrency);
+#                               the body carries the buyer's own token, which the assigner verifies
 #   assigner (SQS -> Lambda)  -> positions handed out in blocks: one counter update per batch, not per buyer
 #   ticker (every minute)     -> raises "now serving" at a set rate, never past the end of the line
 #   queue Lambda (ticketing.tf) -> status, a buyer's place, and a signed admission pass once it's their turn
@@ -21,9 +22,10 @@ locals {
   queue_join_sqs = {
     queue_url       = aws_sqs_queue.joins.url
     credentials_arn = aws_iam_role.queue_join.arn
-    # Built by API Gateway, never by the browser: the buyer from the verified token, the event from the URL,
-    # and the arrival time (epoch ms) from API Gateway's own clock
-    message_body = "{\"eventId\":\"$request.path.eventId\",\"buyerId\":\"$context.authorizer.buyerId\",\"joinedAt\":\"$context.requestTimeEpoch\"}"
+    # The browser's body, passed through unchanged: {"eventId":"...","token":"<its own buyer token>"}.
+    # API Gateway only accepts single values here (it rejected a template mixing text and values), so the
+    # assigner verifies the token's signature itself, and takes the arrival time from SQS's own timestamp.
+    message_body = "$request.body"
   }
 }
 
@@ -86,7 +88,7 @@ locals {
       memory_size          = 256
       timeout              = 30
       reserved_concurrency = 5
-      environment          = {}
+      environment          = { SIGNING_KEY_ID = aws_kms_alias.signing.name } # verifies each join's buyer token
     }
     ticker = {
       description          = "Waiting-room ticker (primary): raises now serving every 2 s while a queue is open"
@@ -146,6 +148,12 @@ data "aws_iam_policy_document" "queue_assigner_access" {
     sid       = "AssignPositions"
     actions   = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:PutItem"]
     resources = [local.table_arns["queue"]]
+  }
+  # Verify each join's buyer token: the PUBLIC key only (fetched once per container), never Sign
+  statement {
+    sid       = "ReadSigningPublicKey"
+    actions   = ["kms:GetPublicKey"]
+    resources = local.signing_key_arns
   }
   # What Lambda needs to poll the join queue on the assigner's behalf
   statement {

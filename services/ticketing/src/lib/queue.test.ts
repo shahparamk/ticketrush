@@ -22,27 +22,41 @@ const join = (messageId: string, eventId: string, buyerId: string, joinedAt: num
   joinedAt,
 });
 
-test("a well-formed join message parses (joinedAt may arrive as text)", () => {
-  assert.deepEqual(parseJoinMessage("m1", body({ eventId: "demo-night", buyerId: B1, joinedAt: "1766160000000" })), {
+// Stands in for token verification: "token-B1" is a valid token for buyer B1 at times up to 2,000 s
+const seenAt: number[] = [];
+const verify = (token: string, atSeconds: number): string | null => {
+  seenAt.push(atSeconds);
+  if (token === "token-B1" && atSeconds <= 2_000) return B1;
+  if (token === "token-not-uuid") return "not-a-uuid";
+  return null;
+};
+
+test("a join with a valid token parses, timed by SQS (the token is checked at that time)", () => {
+  seenAt.length = 0;
+  assert.deepEqual(parseJoinMessage("m1", body({ eventId: "demo-night", token: "token-B1" }), 1_500_250, verify), {
     messageId: "m1",
     eventId: "demo-night",
     buyerId: B1,
-    joinedAt: 1766160000000,
+    joinedAt: 1_500_250,
   });
+  assert.deepEqual(seenAt, [1_500]); // whole seconds of the SQS timestamp
 });
 
-test("malformed join messages are rejected, not crashed on", () => {
-  const bad = [
-    "",
-    "not json",
-    "null",
-    "[]",
-    body({ eventId: "Bad Event", buyerId: B1, joinedAt: 1 }),
-    body({ eventId: "demo-night", buyerId: "not-a-uuid", joinedAt: 1 }),
-    body({ eventId: "demo-night", buyerId: B1, joinedAt: "soon" }),
-    body({ eventId: "demo-night", buyerId: B1 }),
+test("malformed joins, bad tokens and tokens not valid when sent are rejected, not crashed on", () => {
+  const bad: Array<[string, number]> = [
+    ["", 1_000_000],
+    ["not json", 1_000_000],
+    ["null", 1_000_000],
+    ["[]", 1_000_000],
+    [body({ eventId: "Bad Event", token: "token-B1" }), 1_000_000],
+    [body({ eventId: "demo-night" }), 1_000_000], // no token
+    [body({ eventId: "demo-night", token: "forged" }), 1_000_000],
+    [body({ eventId: "demo-night", token: "token-B1" }), 2_500_000], // expired by the time it was sent
+    [body({ eventId: "demo-night", token: "token-B1" }), Number.NaN], // no SQS timestamp
+    [body({ eventId: "demo-night", token: "token-not-uuid" }), 1_000_000], // a buyer ID we never issue
+    [body({ eventId: "demo-night", token: "x".repeat(5_000) }), 1_000_000],
   ];
-  for (const b of bad) assert.equal(parseJoinMessage("m", b), null, b);
+  for (const [b, sent] of bad) assert.equal(parseJoinMessage("m", b, sent, verify), null, b.slice(0, 60));
 });
 
 test("a batch is grouped by event, repeats keep the earliest join, and joins are ordered by arrival", () => {

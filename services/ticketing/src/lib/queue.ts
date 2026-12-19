@@ -11,7 +11,7 @@ export interface JoinRequest {
   messageId: string; // the SQS message it came from (for partial batch failures)
   eventId: string;
   buyerId: string;
-  joinedAt: number; // epoch milliseconds, stamped by API Gateway
+  joinedAt: number; // epoch milliseconds, when SQS received the join
 }
 
 export interface EventBatch {
@@ -26,9 +26,20 @@ export interface QueueEntry {
 
 export type AdmitDecision = "ADMIT" | "WAIT" | "NOT_IN_LINE" | "WINDOW_CLOSED";
 
-// The join message is written by API Gateway, not by the browser: the buyer ID comes from the verified
-// token and the event from the URL. It's still validated, because a bad message must never crash a batch.
-export function parseJoinMessage(messageId: string, body: string): JoinRequest | null {
+// The join message is the browser's request body, passed through by API Gateway unchanged:
+//   {"eventId":"demo-boston","token":"<the buyer's own signed token>"}
+// API Gateway only accepts single values for a message (it rejects templates mixing text and values), so it
+// can't stamp the buyer ID in. Instead the browser includes its token and the assigner verifies it: signature,
+// issuer, audience, and that it was valid when SQS received the message. A token can't be forged without the
+// KMS key, so nobody can join as another buyer. The arrival time is SQS's own timestamp, not the browser's.
+export type BuyerVerifier = (token: string, atSeconds: number) => string | null; // the buyer ID, or null
+
+export function parseJoinMessage(
+  messageId: string,
+  body: string,
+  sentAtMs: number,
+  verifyBuyer: BuyerVerifier,
+): JoinRequest | null {
   let data: unknown;
   try {
     data = JSON.parse(body);
@@ -36,12 +47,13 @@ export function parseJoinMessage(messageId: string, body: string): JoinRequest |
     return null;
   }
   if (typeof data !== "object" || data === null) return null;
-  const { eventId, buyerId, joinedAt } = data as Record<string, unknown>;
+  const { eventId, token } = data as Record<string, unknown>;
   if (typeof eventId !== "string" || !EVENT_ID.test(eventId)) return null;
-  if (typeof buyerId !== "string" || !BUYER_ID.test(buyerId)) return null;
-  const t = Number(joinedAt); // API Gateway mappings produce text, so "1766160000000" is accepted
-  if (!Number.isFinite(t) || t <= 0) return null;
-  return { messageId, eventId, buyerId, joinedAt: t };
+  if (typeof token !== "string" || token.length === 0 || token.length > 4096) return null;
+  if (!Number.isFinite(sentAtMs) || sentAtMs <= 0) return null;
+  const buyerId = verifyBuyer(token, Math.floor(sentAtMs / 1000));
+  if (!buyerId || !BUYER_ID.test(buyerId)) return null;
+  return { messageId, eventId, buyerId, joinedAt: sentAtMs };
 }
 
 // Groups a batch by event, keeps each buyer's EARLIEST join (a double click is one place in line),
