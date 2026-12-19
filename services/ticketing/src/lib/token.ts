@@ -20,9 +20,14 @@ export type DerSigner = (data: Uint8Array) => Promise<Uint8Array>;
 export type VerifyFailure = "MALFORMED" | "BAD_ALGORITHM" | "BAD_SIGNATURE" | "BAD_CLAIMS" | "EXPIRED" | "NOT_YET_VALID";
 export type VerifyResult = { ok: true; claims: BuyerClaims } | { ok: false; reason: VerifyFailure };
 
+// A token whose format, algorithm and signature are valid, BEFORE checking what its claims say.
+// Buyer tokens and admission passes share this step and differ only in the claims they require.
+export type SignatureResult = { ok: true; claims: Record<string, unknown> } | { ok: false; reason: VerifyFailure };
+
 const b64url = (data: Uint8Array | string): string => Buffer.from(data).toString("base64url");
 const fromB64url = (s: string): Buffer => Buffer.from(s, "base64url");
-const fail = (reason: VerifyFailure): VerifyResult => ({ ok: false, reason });
+const fail = (reason: VerifyFailure): { ok: false; reason: VerifyFailure } => ({ ok: false, reason });
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 // KMS signs ECDSA in DER (a SEQUENCE of two INTEGERs, r and s). JWTs (ES256) need r and s as
 // two fixed 32-byte numbers side by side (64 bytes). This converts one to the other.
@@ -45,7 +50,8 @@ export function derToJose(der: Uint8Array, size = 32): Buffer {
   return Buffer.concat([readInt(), readInt()]);
 }
 
-export async function issueToken(sign: DerSigner, claims: BuyerClaims): Promise<string> {
+// Signs any claims object as an ES256 JWT (buyer tokens and admission passes)
+export async function issueToken(sign: DerSigner, claims: object): Promise<string> {
   const header = b64url(JSON.stringify({ alg: "ES256", typ: "JWT", kid: KEY_ID }));
   const payload = b64url(JSON.stringify(claims));
   const signingInput = `${header}.${payload}`;
@@ -53,19 +59,21 @@ export async function issueToken(sign: DerSigner, claims: BuyerClaims): Promise<
   return `${signingInput}.${b64url(signature)}`;
 }
 
-export function verifyToken(token: string, publicKey: KeyObject, nowSeconds: number, clockSkewSeconds = 30): VerifyResult {
+// Checks the format, the algorithm and the signature only. Callers then check the claims they expect.
+export function verifySignature(token: string, publicKey: KeyObject): SignatureResult {
   const parts = token.split(".");
   if (parts.length !== 3 || parts.some((p) => p.length === 0)) return fail("MALFORMED");
   const [h, p, s] = parts as [string, string, string];
 
-  let header: { alg?: unknown };
-  let claims: Partial<BuyerClaims>;
+  let header: unknown;
+  let claims: unknown;
   try {
     header = JSON.parse(fromB64url(h).toString("utf8"));
     claims = JSON.parse(fromB64url(p).toString("utf8"));
   } catch {
     return fail("MALFORMED");
   }
+  if (!isObject(header) || !isObject(claims)) return fail("MALFORMED");
 
   // Only ES256: never accept "none" or anything else the token claims for itself
   if (header.alg !== "ES256") return fail("BAD_ALGORITHM");
@@ -75,18 +83,33 @@ export function verifyToken(token: string, publicKey: KeyObject, nowSeconds: num
   const valid = cryptoVerify("sha256", Buffer.from(`${h}.${p}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, signature);
   if (!valid) return fail("BAD_SIGNATURE");
 
+  return { ok: true, claims };
+}
+
+// Expiry and not-before, with clock skew. Returns the failure, or null if the times are fine.
+export function checkTimes(iat: number, exp: number, nowSeconds: number, clockSkewSeconds: number): VerifyFailure | null {
+  if (exp <= nowSeconds - clockSkewSeconds) return "EXPIRED";
+  if (iat > nowSeconds + clockSkewSeconds) return "NOT_YET_VALID";
+  return null;
+}
+
+export function verifyToken(token: string, publicKey: KeyObject, nowSeconds: number, clockSkewSeconds = 30): VerifyResult {
+  const signed = verifySignature(token, publicKey);
+  if (!signed.ok) return signed;
+
+  const { iss, aud, sub, iat, exp, jti } = signed.claims;
   if (
-    claims.iss !== ISSUER ||
-    claims.aud !== AUDIENCE ||
-    typeof claims.sub !== "string" ||
-    typeof claims.jti !== "string" ||
-    typeof claims.iat !== "number" ||
-    typeof claims.exp !== "number"
+    iss !== ISSUER ||
+    aud !== AUDIENCE || // an admission pass (a different audience) is rejected here
+    typeof sub !== "string" ||
+    typeof jti !== "string" ||
+    typeof iat !== "number" ||
+    typeof exp !== "number"
   ) {
     return fail("BAD_CLAIMS");
   }
-  if (claims.exp <= nowSeconds - clockSkewSeconds) return fail("EXPIRED");
-  if (claims.iat > nowSeconds + clockSkewSeconds) return fail("NOT_YET_VALID");
+  const timing = checkTimes(iat, exp, nowSeconds, clockSkewSeconds);
+  if (timing) return fail(timing);
 
-  return { ok: true, claims: claims as BuyerClaims };
+  return { ok: true, claims: { iss, aud, sub, iat, exp, jti } };
 }
