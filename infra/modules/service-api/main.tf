@@ -68,7 +68,7 @@ variable "sqs_routes" {
   type = map(object({
     queue_url       = string
     credentials_arn = string # a role API Gateway assumes to call sqs:SendMessage
-    message_body    = string # a mapping such as {"buyerId":"$context.authorizer.buyerId"}
+    message_body    = string # ONE mapping value, e.g. "$request.body" (API Gateway rejects templates mixing text and values)
   }))
   default = {}
 
