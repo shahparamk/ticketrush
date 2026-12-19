@@ -14,7 +14,8 @@
     "seed": "node scripts/seed-event.ts",
     "rush": "node scripts/contention-test.ts",
     "saga-smoke": "node scripts/saga-smoke.ts",
-    "checkout-rush": "node scripts/checkout-rush.ts"
+    "checkout-rush": "node scripts/checkout-rush.ts",
+    "queue": "node scripts/queue-admin.ts"
   },
   "dependencies": {
     "@aws-sdk/client-apigatewaymanagementapi": "3.1175.0",

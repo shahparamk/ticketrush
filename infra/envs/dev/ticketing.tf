@@ -4,6 +4,7 @@
 #   authorizer: verifies buyer tokens (KMS GetPublicKey only)
 #   hold:       holds/releases seats (conditional transactions on seats, buyers, idempotency)
 #   orders:     checkout (creates the order, starts the checkout saga) and order status
+#   queue:      the waiting room's status, a buyer's place in line, and admission passes (KMS Sign)
 
 # Origins allowed to call the API from a browser: the buyer site, and the local dev server (dev only)
 locals {
@@ -12,7 +13,7 @@ locals {
 
 locals {
   ticketing_name = "${local.name}-ticketing"
-  ticketing_fns  = toset(["read", "session", "authorizer", "hold", "orders"])
+  ticketing_fns  = toset(["read", "session", "authorizer", "hold", "orders", "queue"])
 
   table_arns = {
     for k, t in aws_dynamodb_table.this : k => "arn:aws:dynamodb:*:${var.account_id}:table/${t.name}"
@@ -28,6 +29,15 @@ locals {
     "POST /orders",
     "GET /orders/{orderId}",
   ]
+  # The waiting room (Phase 5). Joining is a separate route that goes straight to SQS (queue.tf, primary only).
+  queue_status_route = "GET /events/{eventId}/queue"
+  queue_buyer_routes = [
+    "GET /events/{eventId}/queue/me",
+    "POST /events/{eventId}/queue/admit",
+  ]
+  # With the switch on, these need an admission pass as well as a buyer token (the same list as PASS_ROUTES in
+  # services/ticketing/src/handlers/authorizer.ts, which checks the pass itself)
+  pass_routes = var.admission_required ? ["POST /events/{eventId}/seats/{seatId}/hold", "POST /orders"] : []
 
   ticketing_role_descriptions = {
     read       = "Ticketing read Lambda (both regions): read-only access to events and seats"
@@ -35,6 +45,7 @@ locals {
     authorizer = "Ticketing authorizer Lambda (both regions): verifies buyer tokens with the KMS public key"
     hold       = "Ticketing hold Lambda (both regions): conditional writes to seats, buyers and idempotency"
     orders     = "Ticketing orders Lambda (both regions): creates orders and starts the checkout saga"
+    queue      = "Ticketing queue Lambda (both regions): waiting-room status, places in line, admission passes (KMS Sign)"
   }
 }
 
@@ -166,6 +177,31 @@ data "aws_iam_policy_document" "ticketing_orders_access" {
   }
 }
 
+data "aws_iam_policy_document" "ticketing_queue_access" {
+  # Read the line (head, tail, a buyer's row) and record a buyer's first admission: item-level only
+  statement {
+    sid       = "QueueReadAndAdmit"
+    actions   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+    resources = [local.table_arns["queue"]]
+  }
+  statement {
+    sid       = "UseKeyThroughDynamoDB"
+    actions   = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
+    resources = local.data_key_arns
+    condition {
+      test     = "StringLike"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.*.amazonaws.com"]
+    }
+  }
+  # Sign admission passes with the buyer-token key (a different audience, so a pass is never a token)
+  statement {
+    sid       = "SignAdmissionPasses"
+    actions   = ["kms:Sign"]
+    resources = local.signing_key_arns
+  }
+}
+
 locals {
   ticketing_extra_policy = {
     read       = data.aws_iam_policy_document.ticketing_read_access.json
@@ -173,6 +209,7 @@ locals {
     authorizer = data.aws_iam_policy_document.ticketing_verify.json
     hold       = data.aws_iam_policy_document.ticketing_hold_access.json
     orders     = data.aws_iam_policy_document.ticketing_orders_access.json
+    queue      = data.aws_iam_policy_document.ticketing_queue_access.json
   }
 }
 
@@ -210,7 +247,8 @@ moved {
 
 # The same functions in both regions; only the region role, keys and state machine differ.
 # Reserved concurrency is a CEILING, not a cost (Lambda bills per use). Per region the account has 1,000 and
-# AWS keeps at least 100 unreserved: 10 (hello) + 20 + 20 + 400 + 300 + 20 (orders) + 100 (saga) = 870, 130 free.
+# AWS keeps at least 100 unreserved: 10 (hello) + 20 + 20 + 400 + 300 + 20 (orders) + 100 (saga) + 20 (queue)
+# = 890; the primary also runs the queue assigner (5) and ticker (1): 896, leaving 104 free there.
 locals {
   ticketing_functions = {
     for region_role in ["primary", "standby"] : region_role => {
@@ -254,9 +292,10 @@ locals {
         # so the 60 s cache can't help, and a throttled authorizer caches nothing, so retries re-invoke it)
         reserved_concurrency = 400
         environment = {
-          SIGNING_KEY_ID = aws_kms_alias.signing.name
-          REGION_ROLE    = region_role
-          APP_VERSION    = var.app_version
+          SIGNING_KEY_ID     = aws_kms_alias.signing.name
+          ADMISSION_REQUIRED = tostring(var.admission_required) # the waiting-room switch (queue.tf)
+          REGION_ROLE        = region_role
+          APP_VERSION        = var.app_version
         }
       }
       hold = {
@@ -270,11 +309,12 @@ locals {
         # containers take up to ~1 s, so 300/s needs room for ~300 at the start of a rush
         reserved_concurrency = 300
         environment = {
-          SEATS_TABLE       = aws_dynamodb_table.this["seats"].name
-          BUYERS_TABLE      = aws_dynamodb_table.this["buyers"].name
-          IDEMPOTENCY_TABLE = aws_dynamodb_table.this["idempotency"].name
-          REGION_ROLE       = region_role # the standby answers writes with 503 (failover flips this in Phase 6)
-          APP_VERSION       = var.app_version
+          SEATS_TABLE        = aws_dynamodb_table.this["seats"].name
+          BUYERS_TABLE       = aws_dynamodb_table.this["buyers"].name
+          IDEMPOTENCY_TABLE  = aws_dynamodb_table.this["idempotency"].name
+          ADMISSION_REQUIRED = tostring(var.admission_required)
+          REGION_ROLE        = region_role # the standby answers writes with 503 (failover flips this in Phase 6)
+          APP_VERSION        = var.app_version
         }
       }
       orders = {
@@ -289,10 +329,26 @@ locals {
           ORDERS_TABLE = aws_dynamodb_table.this["orders"].name
           SEATS_TABLE  = aws_dynamodb_table.this["seats"].name
           # Each region starts its OWN workflow (the standby's is used only after a failover)
-          STATE_MACHINE_ARN = region_role == "primary" ? module.checkout_primary.state_machine_arn : module.checkout_secondary.state_machine_arn
-          PRICE_CENTS       = "7500"
-          REGION_ROLE       = region_role # the standby refuses checkouts (503) but still answers order status
-          APP_VERSION       = var.app_version
+          STATE_MACHINE_ARN  = region_role == "primary" ? module.checkout_primary.state_machine_arn : module.checkout_secondary.state_machine_arn
+          PRICE_CENTS        = "7500"
+          ADMISSION_REQUIRED = tostring(var.admission_required)
+          REGION_ROLE        = region_role # the standby refuses checkouts (503) but still answers order status
+          APP_VERSION        = var.app_version
+        }
+      }
+      queue = {
+        zip_path             = data.archive_file.ticketing["queue"].output_path
+        zip_hash             = data.archive_file.ticketing["queue"].output_base64sha256
+        role_arn             = aws_iam_role.ticketing["queue"].arn
+        routes               = concat([local.queue_status_route], local.queue_buyer_routes)
+        memory_size          = 256
+        timeout              = 10
+        reserved_concurrency = 20
+        environment = {
+          QUEUE_TABLE    = aws_dynamodb_table.this["queue"].name
+          SIGNING_KEY_ID = aws_kms_alias.signing.name
+          REGION_ROLE    = region_role # the standby answers status, but refuses admissions (503)
+          APP_VERSION    = var.app_version
         }
       }
     }
@@ -305,6 +361,11 @@ locals {
   ticketing_route_throttles = {
     "POST /events/{eventId}/seats/{seatId}/hold" = { rate_limit = 300, burst_limit = 200 }
     "POST /session"                              = { rate_limit = 100, burst_limit = 200 }
+    # The waiting room. The join route only puts a message on SQS, so it can take far more; the load test
+    # (5d) will measure where the real limits are, and these get tuned from that.
+    "POST /events/{eventId}/queue"   = { rate_limit = 500, burst_limit = 1000 }
+    "GET /events/{eventId}/queue/me" = { rate_limit = 200, burst_limit = 400 }
+    "GET /events/{eventId}/queue"    = { rate_limit = 200, burst_limit = 400 }
   }
 }
 
@@ -317,13 +378,15 @@ module "ticketing_primary" {
   kms_key_arn          = aws_kms_key.data.arn
   functions            = local.ticketing_functions["primary"]
   authorizer_function  = "authorizer"
-  protected_routes     = concat(["GET /me"], local.hold_routes, local.order_routes)
+  protected_routes     = concat(["GET /me"], local.hold_routes, local.order_routes, local.queue_buyer_routes)
+  pass_routes          = local.pass_routes
+  sqs_routes           = local.queue_join_route # joining the line: primary only (queue.tf explains why)
   throttle_rate_limit  = 50
   throttle_burst_limit = 100
   route_throttles      = local.ticketing_route_throttles
   cors_allowed_origins = local.site_origins
 
-  depends_on = [aws_iam_role_policy.ticketing]
+  depends_on = [aws_iam_role_policy.ticketing, aws_iam_role_policy.queue_join]
 }
 
 module "ticketing_secondary" {
@@ -335,10 +398,11 @@ module "ticketing_secondary" {
   kms_key_arn          = aws_kms_replica_key.data.arn
   functions            = local.ticketing_functions["standby"]
   authorizer_function  = "authorizer"
-  protected_routes     = concat(["GET /me"], local.hold_routes, local.order_routes)
+  protected_routes     = concat(["GET /me"], local.hold_routes, local.order_routes, local.queue_buyer_routes)
+  pass_routes          = local.pass_routes
   throttle_rate_limit  = 50
   throttle_burst_limit = 100
-  route_throttles      = local.ticketing_route_throttles
+  route_throttles      = { for k, v in local.ticketing_route_throttles : k => v if !contains(keys(local.queue_join_route), k) }
   cors_allowed_origins = local.site_origins
 
   depends_on = [aws_iam_role_policy.ticketing]

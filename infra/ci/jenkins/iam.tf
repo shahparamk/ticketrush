@@ -233,6 +233,20 @@ data "aws_iam_policy_document" "jenkins_deploy" {
       "arn:aws:states:*:${var.account_id}:execution:ticketrush-dev-*:*",
     ]
   }
+  # SQS (Phase 5): only ticketrush-dev-* queues (the waiting room's join queue and its dead-letter queue)
+  statement {
+    sid       = "ManageTicketRushQueues"
+    actions   = ["sqs:*"]
+    resources = ["arn:aws:sqs:*:${var.account_id}:ticketrush-dev-*"]
+  }
+
+  # EventBridge (Phase 5): only ticketrush-dev-* rules on the default bus (the waiting room's once-a-minute ticker)
+  statement {
+    sid       = "ManageTicketRushScheduleRules"
+    actions   = ["events:PutRule", "events:DeleteRule", "events:EnableRule", "events:DisableRule", "events:PutTargets", "events:RemoveTargets", "events:TagResource", "events:UntagResource"]
+    resources = ["arn:aws:events:*:${var.account_id}:rule/ticketrush-dev-*"]
+  }
+
   # Checks a definition before saving it; it touches no resource
   statement {
     sid       = "ValidateStateMachineDefinitions"
@@ -302,7 +316,8 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     actions   = ["iam:DeleteRole", "iam:TagRole", "iam:UntagRole", "iam:UpdateRole", "iam:UpdateRoleDescription", "iam:UpdateAssumeRolePolicy"]
     resources = [local.workload_roles]
   }
-  # Hand those roles ONLY to Lambda (functions) and Step Functions (state machines)
+  # Hand those roles ONLY to Lambda (functions), Step Functions (state machines) and API Gateway
+  # (Phase 5: the waiting room's join route sends straight to SQS with a role, without a Lambda)
   statement {
     sid       = "PassWorkloadRolesToServices"
     actions   = ["iam:PassRole"]
@@ -310,7 +325,7 @@ data "aws_iam_policy_document" "jenkins_deploy" {
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
-      values   = ["lambda.amazonaws.com", "states.amazonaws.com"]
+      values   = ["lambda.amazonaws.com", "states.amazonaws.com", "apigateway.amazonaws.com"]
     }
   }
   # Never allow removing the boundary from a role

@@ -52,6 +52,32 @@ variable "protected_routes" {
   }
 }
 
+variable "pass_routes" {
+  description = "Routes that also need an admission pass (waiting room); they get a SEPARATE authorizer whose cache key includes the pass header"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.pass_routes) == 0 || var.authorizer_function != null
+    error_message = "pass_routes needs an authorizer_function."
+  }
+}
+
+variable "sqs_routes" {
+  description = "Routes that send their request straight to an SQS queue (no Lambda), protected by the buyer-token authorizer"
+  type = map(object({
+    queue_url       = string
+    credentials_arn = string # a role API Gateway assumes to call sqs:SendMessage
+    message_body    = string # a mapping such as {"buyerId":"$context.authorizer.buyerId"}
+  }))
+  default = {}
+
+  validation {
+    condition     = length(var.sqs_routes) == 0 || var.authorizer_function != null
+    error_message = "sqs_routes needs an authorizer_function."
+  }
+}
+
 variable "throttle_rate_limit" {
   description = "Default steady-state requests per second for each route"
   type        = number
@@ -149,7 +175,7 @@ resource "aws_apigatewayv2_api" "this" {
     content {
       allow_origins     = var.cors_allowed_origins
       allow_methods     = ["GET", "POST", "DELETE", "OPTIONS"]
-      allow_headers     = ["authorization", "content-type", "idempotency-key"]
+      allow_headers     = ["authorization", "content-type", "idempotency-key", "x-admission-pass"]
       expose_headers    = ["idempotent-replayed"]
       allow_credentials = false # tokens travel in the Authorization header, never in cookies
       max_age           = 3600  # browsers may reuse a preflight answer for an hour
@@ -180,14 +206,57 @@ resource "aws_apigatewayv2_authorizer" "this" {
   authorizer_result_ttl_in_seconds  = 60
 }
 
+# The same Lambda as a second authorizer, for routes that need an admission pass. API Gateway caches an
+# authorizer's answer by its identity sources, across EVERY route using it: with one shared authorizer, an
+# "allowed" cached for GET /me (token only) would be reused for a hold. Here the cache key is token + pass,
+# and a request missing either header gets a 401 without invoking the Lambda at all.
+resource "aws_apigatewayv2_authorizer" "pass" {
+  count                             = length(var.pass_routes) == 0 ? 0 : 1
+  api_id                            = aws_apigatewayv2_api.this.id
+  name                              = "${var.name}-pass-authorizer"
+  authorizer_type                   = "REQUEST"
+  authorizer_uri                    = aws_lambda_function.fn[var.authorizer_function].invoke_arn
+  identity_sources                  = ["$request.header.Authorization", "$request.header.X-Admission-Pass"]
+  authorizer_payload_format_version = "2.0"
+  enable_simple_responses           = true
+  authorizer_result_ttl_in_seconds  = 60
+}
+
 resource "aws_apigatewayv2_route" "this" {
   #checkov:skip=CKV_AWS_309:Read routes and POST /session are public by design; buyer routes use the Lambda authorizer (authorization_type CUSTOM)
   for_each           = local.routes
   api_id             = aws_apigatewayv2_api.this.id
   route_key          = each.key
   target             = "integrations/${aws_apigatewayv2_integration.fn[each.value].id}"
-  authorization_type = contains(var.protected_routes, each.key) ? "CUSTOM" : "NONE"
-  authorizer_id      = contains(var.protected_routes, each.key) ? aws_apigatewayv2_authorizer.this[0].id : null
+  authorization_type = contains(var.pass_routes, each.key) || contains(var.protected_routes, each.key) ? "CUSTOM" : "NONE"
+  authorizer_id = (
+    contains(var.pass_routes, each.key) ? aws_apigatewayv2_authorizer.pass[0].id :
+    contains(var.protected_routes, each.key) ? aws_apigatewayv2_authorizer.this[0].id : null
+  )
+}
+
+# --- Routes that go straight to SQS: a burst of requests costs no Lambda concurrency at all ---
+resource "aws_apigatewayv2_integration" "sqs" {
+  for_each               = var.sqs_routes
+  api_id                 = aws_apigatewayv2_api.this.id
+  integration_type       = "AWS_PROXY"
+  integration_subtype    = "SQS-SendMessage"
+  credentials_arn        = each.value.credentials_arn
+  payload_format_version = "1.0" # AWS service integrations only support 1.0
+
+  request_parameters = {
+    QueueUrl    = each.value.queue_url
+    MessageBody = each.value.message_body
+  }
+}
+
+resource "aws_apigatewayv2_route" "sqs" {
+  for_each           = var.sqs_routes
+  api_id             = aws_apigatewayv2_api.this.id
+  route_key          = each.key
+  target             = "integrations/${aws_apigatewayv2_integration.sqs[each.key].id}"
+  authorization_type = "CUSTOM" # the message carries the buyer ID from the verified token, never from the client
+  authorizer_id      = aws_apigatewayv2_authorizer.this[0].id
 }
 
 resource "aws_apigatewayv2_stage" "default" {
@@ -223,7 +292,7 @@ resource "aws_apigatewayv2_stage" "default" {
     })
   }
 
-  depends_on = [aws_apigatewayv2_route.this]
+  depends_on = [aws_apigatewayv2_route.this, aws_apigatewayv2_route.sqs]
 }
 
 # Each function may be invoked only by THIS API (routes and the authorizer)

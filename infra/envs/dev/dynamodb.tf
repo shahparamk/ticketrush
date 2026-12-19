@@ -35,6 +35,14 @@ locals {
       range_key = "buyerId"
       ttl       = "expiresAt"
     }
+    # The waiting room (Phase 5): one row per buyer in line (eventId, buyerId) with their position, plus two
+    # rows per event: "#tail" (the counter that hands out positions) and "#head" (now serving, open, rate).
+    # Buyers' rows delete themselves a day after joining (TTL).
+    queue = {
+      hash_key  = "eventId"
+      range_key = "buyerId"
+      ttl       = "expiresAt"
+    }
     # The mock payment provider's OWN ledger: one decision per order (CHARGED / DECLINED / REFUNDED / VOIDED).
     # Kept separate from orders, so tests can compare what was charged with what was sold.
     payments = {
