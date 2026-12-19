@@ -1,4 +1,5 @@
 import type { APIGatewayProxyEventV2WithLambdaAuthorizer, APIGatewayProxyStructuredResultV2 } from "aws-lambda";
+import { admissionError, admissionRequiredFromEnv } from "../lib/admission-check.ts";
 import { error, json } from "../lib/http.ts";
 import { requestHash } from "../lib/holds.ts";
 import {
@@ -15,9 +16,9 @@ import {
 } from "../lib/order-api.ts";
 import { CHECKOUT_SECONDS } from "../lib/orders.ts";
 import { EVENT_ID, IDEMPOTENCY_KEY, SEAT_ID } from "../lib/validate.ts";
-import type { BuyerContext } from "./session.ts";
+import type { AdmittedBuyerContext } from "./authorizer.ts";
 
-type OrdersEvent = APIGatewayProxyEventV2WithLambdaAuthorizer<BuyerContext>;
+type OrdersEvent = APIGatewayProxyEventV2WithLambdaAuthorizer<AdmittedBuyerContext>;
 type Result = APIGatewayProxyStructuredResultV2;
 
 export interface OrdersDeps {
@@ -26,6 +27,7 @@ export interface OrdersDeps {
   now?: () => number;
   priceCents?: number;
   regionRole?: () => string;
+  admissionRequired?: () => boolean;
 }
 
 const log = (fields: Record<string, unknown>) => console.log(JSON.stringify({ msg: "orders", ...fields }));
@@ -48,6 +50,7 @@ export function makeOrdersHandler(deps: OrdersDeps) {
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
   const priceCents = deps.priceCents ?? 7500;
   const regionRole = deps.regionRole ?? (() => process.env.REGION_ROLE ?? "primary");
+  const admissionRequired = deps.admissionRequired ?? admissionRequiredFromEnv;
   const { repo, startCheckout } = deps;
 
   return async (event: OrdersEvent): Promise<Result> => {
@@ -60,7 +63,7 @@ export function makeOrdersHandler(deps: OrdersDeps) {
         case "POST /orders":
           return await createOrder(event, region, buyerId);
         case "GET /orders/{orderId}":
-          return await getOrder(event, region, buyerId);
+          return await getOrder(event, region, buyerId); // checking an order's status never needs a pass
         default:
           return error(404, "ROUTE_NOT_FOUND", `No route ${event.routeKey}`);
       }
@@ -89,6 +92,14 @@ export function makeOrdersHandler(deps: OrdersDeps) {
     }
     const { eventId, seatIds, cardToken } = body;
     if (typeof eventId !== "string" || !EVENT_ID.test(eventId)) return error(400, "BAD_EVENT_ID", "Invalid eventId");
+
+    // Waiting room: only buyers admitted for THIS event may check out its seats (when the switch is on)
+    const denied = admissionError(admissionRequired(), event.requestContext.authorizer?.lambda?.admittedEventId, eventId);
+    if (denied) {
+      log({ outcome: "no_admission", eventId });
+      return denied;
+    }
+
     if (
       !Array.isArray(seatIds) ||
       seatIds.length < 1 ||

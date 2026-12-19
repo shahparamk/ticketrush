@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { APIGatewayProxyEventV2WithLambdaAuthorizer, APIGatewayProxyStructuredResultV2 } from "aws-lambda";
+import { admissionError, admissionRequiredFromEnv } from "../lib/admission-check.ts";
 import { error, json } from "../lib/http.ts";
 import { DynamoHoldRepo, type HoldRepo, type IdempotencyItem } from "../lib/hold-repository.ts";
 import {
@@ -13,9 +14,9 @@ import {
 } from "../lib/holds.ts";
 import { effectiveStatus } from "../lib/seats.ts";
 import { EVENT_ID, IDEMPOTENCY_KEY, SEAT_ID } from "../lib/validate.ts";
-import type { BuyerContext } from "./session.ts";
+import type { AdmittedBuyerContext } from "./authorizer.ts";
 
-type HoldEvent = APIGatewayProxyEventV2WithLambdaAuthorizer<BuyerContext>;
+type HoldEvent = APIGatewayProxyEventV2WithLambdaAuthorizer<AdmittedBuyerContext>;
 type Result = APIGatewayProxyStructuredResultV2;
 
 const MAX_ATTEMPTS = 6; // retries for buyer-record races and DynamoDB TransactionConflict under contention
@@ -29,6 +30,7 @@ export interface HoldDeps {
   regionRole?: () => string;
   maxHolds?: number;
   holdSeconds?: number;
+  admissionRequired?: () => boolean;
 }
 
 const log = (fields: Record<string, unknown>) => console.log(JSON.stringify({ msg: "hold", ...fields }));
@@ -40,6 +42,7 @@ export function makeHoldHandler(deps: HoldDeps) {
   const regionRole = deps.regionRole ?? (() => process.env.REGION_ROLE ?? "primary");
   const maxHolds = deps.maxHolds ?? MAX_HOLDS_PER_BUYER;
   const holdSeconds = deps.holdSeconds ?? HOLD_SECONDS;
+  const admissionRequired = deps.admissionRequired ?? admissionRequiredFromEnv;
   const repo = deps.repo;
 
   // Per-container cache of "seats left" per event, so a rush doesn't count the seats on every 409
@@ -66,7 +69,7 @@ export function makeHoldHandler(deps: HoldDeps) {
         case "POST /events/{eventId}/seats/{seatId}/hold":
           return await hold(event, region, buyerId, eventId, seatId);
         case "DELETE /events/{eventId}/seats/{seatId}/hold":
-          return await release(region, buyerId, eventId, seatId);
+          return await release(region, buyerId, eventId, seatId); // giving a seat back never needs a pass
         default:
           return error(404, "ROUTE_NOT_FOUND", `No route ${event.routeKey}`);
       }
@@ -77,6 +80,13 @@ export function makeHoldHandler(deps: HoldDeps) {
   };
 
   async function hold(event: HoldEvent, region: string, buyerId: string, eventId: string, seatId: string): Promise<Result> {
+    // Waiting room: only buyers admitted for THIS event may hold its seats (when the switch is on)
+    const denied = admissionError(admissionRequired(), event.requestContext.authorizer?.lambda?.admittedEventId, eventId);
+    if (denied) {
+      log({ outcome: "no_admission", eventId, seatId });
+      return denied;
+    }
+
     const key = event.headers?.["idempotency-key"] ?? "";
     if (!IDEMPOTENCY_KEY.test(key)) {
       return error(400, "IDEMPOTENCY_KEY_REQUIRED", "Send an Idempotency-Key header (8-64 letters, digits, - or _)");

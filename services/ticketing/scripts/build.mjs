@@ -2,7 +2,20 @@
 import { build } from "esbuild";
 
 // Add new handlers here as they're written
-const handlers = ["read", "session", "authorizer", "hold", "payment", "checkout", "orders", "live", "broadcast"];
+const handlers = [
+  "read",
+  "session",
+  "authorizer",
+  "hold",
+  "payment",
+  "checkout",
+  "orders",
+  "live",
+  "broadcast",
+  "queue",
+  "queue-assigner",
+  "queue-ticker",
+];
 
 await build({
   entryPoints: Object.fromEntries(handlers.map((name) => [`${name}/index`, `src/handlers/${name}.ts`])),

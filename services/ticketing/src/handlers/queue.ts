@@ -1,0 +1,141 @@
+import { randomUUID } from "node:crypto";
+import type { APIGatewayProxyEventV2WithLambdaAuthorizer, APIGatewayProxyStructuredResultV2 } from "aws-lambda";
+import { ADMISSION_AUDIENCE, ADMISSION_TTL_SECONDS, issueAdmissionPass } from "../lib/admission.ts";
+import { error, json } from "../lib/http.ts";
+import { kmsSigner } from "../lib/kms.ts";
+import { ADMISSION_WINDOW_SECONDS, admitDecision, estimateWaitSeconds } from "../lib/queue.ts";
+import { DynamoQueueRepo, type QueueRepo } from "../lib/queue-repository.ts";
+import { ISSUER, type DerSigner } from "../lib/token.ts";
+import { EVENT_ID } from "../lib/validate.ts";
+import type { BuyerContext } from "./session.ts";
+
+type QueueEvent = APIGatewayProxyEventV2WithLambdaAuthorizer<BuyerContext>;
+type Result = APIGatewayProxyStructuredResultV2;
+
+// Browsers read the status every ~2 s. CloudFront (5c) caches it for 1 s, so however many people are in line,
+// the API sees about one status request per second per edge location.
+const STATUS_CACHE = { "cache-control": "public, max-age=1" };
+
+export interface QueueDeps {
+  repo: QueueRepo;
+  sign: DerSigner;
+  now?: () => number;
+  newId?: () => string;
+  regionRole?: () => string;
+}
+
+const log = (fields: Record<string, unknown>) => console.log(JSON.stringify({ msg: "queue", ...fields }));
+
+export function makeQueueHandler(deps: QueueDeps) {
+  const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
+  const newId = deps.newId ?? randomUUID;
+  const regionRole = deps.regionRole ?? (() => process.env.REGION_ROLE ?? "primary");
+  const { repo, sign } = deps;
+
+  return async (event: QueueEvent): Promise<Result> => {
+    const region = process.env.AWS_REGION ?? "unknown";
+    const eventId = event.pathParameters?.eventId ?? "";
+    if (!EVENT_ID.test(eventId)) return error(400, "BAD_EVENT_ID", "Invalid eventId");
+
+    try {
+      switch (event.routeKey) {
+        case "GET /events/{eventId}/queue":
+          return await status(region, eventId);
+        case "GET /events/{eventId}/queue/me":
+          return await me(event, region, eventId);
+        case "POST /events/{eventId}/queue/admit":
+          return await admit(event, region, eventId);
+        default:
+          return error(404, "ROUTE_NOT_FOUND", `No route ${event.routeKey}`);
+      }
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "queue failed", routeKey: event.routeKey, eventId, error: String(err) }));
+      return error(500, "INTERNAL", "Something went wrong");
+    }
+  };
+
+  // Public: the same answer for everyone, so it can be cached
+  async function status(region: string, eventId: string): Promise<Result> {
+    const [head, tail] = await Promise.all([repo.getHead(eventId), repo.getTail(eventId)]);
+    if (!head) return error(404, "NO_QUEUE", `Event ${eventId} has no waiting room`);
+    return json(
+      200,
+      {
+        region,
+        eventId,
+        open: head.open,
+        nowServing: head.nowServing,
+        lastPosition: tail,
+        waiting: Math.max(0, tail - head.nowServing),
+        ratePerSecond: head.ratePerSecond,
+      },
+      STATUS_CACHE,
+    );
+  }
+
+  // Protected: this buyer's own place in line
+  async function me(event: QueueEvent, region: string, eventId: string): Promise<Result> {
+    const buyerId = event.requestContext.authorizer?.lambda?.buyerId;
+    if (!buyerId) return error(401, "UNAUTHENTICATED", "No buyer on this request");
+
+    const [head, entry] = await Promise.all([repo.getHead(eventId), repo.getEntry(eventId, buyerId)]);
+    if (!head) return error(404, "NO_QUEUE", `Event ${eventId} has no waiting room`);
+    if (!entry) return error(404, "NOT_IN_LINE", "Not in line for this event yet. If you just joined, try again in a second.");
+
+    return json(200, {
+      region,
+      eventId,
+      position: entry.position,
+      nowServing: head.nowServing,
+      ahead: Math.max(0, entry.position - head.nowServing - 1),
+      estimatedWaitSeconds: head.open ? estimateWaitSeconds(entry.position, head.nowServing, head.ratePerSecond) : null,
+      yourTurn: entry.position <= head.nowServing,
+    });
+  }
+
+  // Protected: once it's this buyer's turn, a signed pass for holds and checkout
+  async function admit(event: QueueEvent, region: string, eventId: string): Promise<Result> {
+    if (regionRole() !== "primary") {
+      return error(503, "READ_ONLY_STANDBY", "This region is a read-only standby; join the line in the primary region");
+    }
+    const buyerId = event.requestContext.authorizer?.lambda?.buyerId;
+    if (!buyerId) return error(401, "UNAUTHENTICATED", "No buyer on this request");
+
+    const t = now();
+    const [head, entry] = await Promise.all([repo.getHead(eventId), repo.getEntry(eventId, buyerId)]);
+    if (!head) return error(404, "NO_QUEUE", `Event ${eventId} has no waiting room`);
+
+    const decision = admitDecision(entry, head.nowServing, t);
+    if (decision === "NOT_IN_LINE" || !entry) return error(404, "NOT_IN_LINE", "Not in line for this event");
+    if (decision === "WAIT") {
+      return error(409, "NOT_YOUR_TURN", `You're #${entry.position} in line; now serving #${head.nowServing}`);
+    }
+    if (decision === "WINDOW_CLOSED") {
+      return error(403, "ADMISSION_WINDOW_CLOSED", "Your turn ended more than 10 minutes ago");
+    }
+
+    // The window is measured from the FIRST admission, so reloading the page never adds time
+    const admittedAt = await repo.markAdmitted(eventId, buyerId, t);
+    const windowEnds = admittedAt + ADMISSION_WINDOW_SECONDS;
+    if (t > windowEnds) return error(403, "ADMISSION_WINDOW_CLOSED", "Your turn ended more than 10 minutes ago");
+
+    const expiresAt = Math.min(t + ADMISSION_TTL_SECONDS, windowEnds);
+    const pass = await issueAdmissionPass(sign, {
+      iss: ISSUER,
+      aud: ADMISSION_AUDIENCE,
+      sub: buyerId,
+      evt: eventId,
+      pos: entry.position,
+      iat: t,
+      exp: expiresAt,
+      jti: newId(),
+    });
+    log({ outcome: "admitted", eventId, position: entry.position, reissued: admittedAt !== t });
+    return json(200, { region, eventId, position: entry.position, pass, expiresAt });
+  }
+}
+
+export const handler = makeQueueHandler({
+  repo: new DynamoQueueRepo(process.env.QUEUE_TABLE ?? ""),
+  sign: kmsSigner(process.env.SIGNING_KEY_ID ?? ""),
+});
