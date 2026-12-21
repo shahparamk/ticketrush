@@ -33,6 +33,7 @@ export function Queue({ api, eventId, onAdmitted }: { api: Api; eventId: string;
 
     (async () => {
       await api.ensureSession();
+      if (stopped) return; // replaced by a newer run (React starts effects twice in development)
       const existing = api.passFor(eventId);
       if (existing) {
         admitted.current(existing.expiresAt); // a reload during the shopping window: straight back in
@@ -40,6 +41,7 @@ export function Queue({ api, eventId, onAdmitted }: { api: Api; eventId: string;
       }
       let joinedAt = Date.now();
       if (!api.hasJoined(eventId)) await api.joinQueue(eventId);
+      if (stopped) return;
 
       while (!stopped) {
         const [s, p] = await Promise.all([api.queueStatus(eventId), api.queuePlace(eventId).catch((e: unknown) => e)]);
@@ -162,7 +164,8 @@ export function Queue({ api, eventId, onAdmitted }: { api: Api; eventId: string;
 
         {status && phase !== "ended" && (
           <p className="queue-crowd">
-            {status.waiting.toLocaleString()} {status.waiting === 1 ? "person" : "people"} waiting · letting in {status.ratePerSecond} per second
+            {status.waiting.toLocaleString()} {status.waiting === 1 ? "person" : "people"} waiting
+            {status.open ? ` · letting in ${status.ratePerSecond} per second` : " · the sale opens soon"}
           </p>
         )}
       </section>

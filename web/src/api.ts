@@ -72,6 +72,9 @@ export class Api {
   private token: string | null = null;
   private tokenExpiresAt = 0;
   private pass: SavedPass | null = null;
+  // Shared while in flight: two callers asking at once get ONE session (one buyer), and one join
+  private sessionInFlight: Promise<void> | null = null;
+  private joinInFlight: Promise<void> | null = null;
 
   constructor(base: string) {
     this.base = base.replace(/\/$/, "");
@@ -118,20 +121,29 @@ export class Api {
 
   async ensureSession(): Promise<void> {
     if (this.token && this.tokenExpiresAt > nowSeconds() + 60) return;
-    const s = await this.request<{ token: string; expiresAt: number }>("POST", "/session", { retry: true });
-    this.saveToken(s.token, s.expiresAt);
+    this.sessionInFlight ??= this.request<{ token: string; expiresAt: number }>("POST", "/session", { retry: true })
+      .then((s) => this.saveToken(s.token, s.expiresAt))
+      .finally(() => {
+        this.sessionInFlight = null;
+      });
+    return this.sessionInFlight;
   }
 
   // Joining goes straight to SQS. API Gateway can only pass the body through, so the body carries this
   // buyer's own token too; the assigner verifies it, so nobody can join as someone else.
-  async joinQueue(eventId: string): Promise<void> {
-    await this.ensureSession();
-    await this.request<unknown>("POST", `/events/${encodeURIComponent(eventId)}/queue`, {
-      body: { eventId, token: this.token },
-      retry: true,
-      auth: true,
+  joinQueue(eventId: string): Promise<void> {
+    this.joinInFlight ??= (async () => {
+      await this.ensureSession();
+      await this.request<unknown>("POST", `/events/${encodeURIComponent(eventId)}/queue`, {
+        body: { eventId, token: this.token },
+        retry: true,
+        auth: true,
+      });
+      sessionStorage.setItem(JOINED_KEY, eventId);
+    })().finally(() => {
+      this.joinInFlight = null;
     });
-    sessionStorage.setItem(JOINED_KEY, eventId);
+    return this.joinInFlight;
   }
 
   queueStatus(eventId: string) {
