@@ -97,6 +97,44 @@ test("me: a token belonging to someone else is never renewed", async () => {
   assert.equal(b.token, undefined);
 });
 
+test("fast lane: the buyer at the front of an open, quiet line is let in without waiting for the ticker", async () => {
+  const { repo, handler } = setup({ nowServing: 100 }); // last advance at 0, now 10,000: quiet
+  await repo.addEntry("demo-night", BUYER, 101, 0);
+  const b = body(await handler(request(ME, BUYER)));
+  assert.deepEqual([b.yourTurn, b.nowServing, b.ahead], [true, 101, 0]);
+  assert.equal((await repo.getHead("demo-night"))?.nowServing, 101);
+  assert.equal((await handler(request(ADMIT, BUYER))).statusCode, 200);
+});
+
+test("fast lane: not for the second in line, a closed sale, or right after another admission", async () => {
+  const second = setup({ nowServing: 100 });
+  await second.repo.addEntry("demo-night", BUYER, 102, 0); // someone (101) is ahead
+  assert.equal(body(await second.handler(request(ME, BUYER))).yourTurn, false);
+
+  const closed = setup({ nowServing: 100, open: false });
+  await closed.repo.addEntry("demo-night", BUYER, 101, 0);
+  assert.equal(body(await closed.handler(request(ME, BUYER))).yourTurn, false);
+
+  const busy = setup({ nowServing: 100 });
+  busy.repo.heads.set("demo-night", { nowServing: 100, open: true, ratePerSecond: 1, updatedAt: 10_000 }); // just advanced
+  await busy.repo.addEntry("demo-night", BUYER, 101, 0);
+  assert.equal(body(await busy.handler(request(ME, BUYER))).yourTurn, false);
+  assert.equal((await busy.repo.getHead("demo-night"))?.nowServing, 100); // the rate holds
+});
+
+test("fast lane: never in the standby region (the line has exactly one writer)", async () => {
+  const standby = setup({ nowServing: 100, role: "standby" });
+  await standby.repo.addEntry("demo-night", BUYER, 101, 0);
+  assert.equal(body(await standby.handler(request(ME, BUYER))).yourTurn, false);
+  assert.equal((await standby.repo.getHead("demo-night"))?.nowServing, 100);
+});
+
+test("fast lane: asking to be admitted at the front of a quiet line works too", async () => {
+  const { repo, handler } = setup({ nowServing: 100 });
+  await repo.addEntry("demo-night", BUYER, 101, 0);
+  assert.equal((await handler(request(ADMIT, BUYER))).statusCode, 200);
+});
+
 test("admit: before your turn it's 409, and nothing is recorded", async () => {
   const { repo, handler } = setup({ nowServing: 100 });
   await repo.addEntry("demo-night", BUYER, 351, 0);

@@ -3,8 +3,8 @@ import type { APIGatewayProxyEventV2WithLambdaAuthorizer, APIGatewayProxyStructu
 import { ADMISSION_AUDIENCE, ADMISSION_TTL_SECONDS, issueAdmissionPass } from "../lib/admission.ts";
 import { error, json } from "../lib/http.ts";
 import { kmsSigner } from "../lib/kms.ts";
-import { ADMISSION_WINDOW_SECONDS, admitDecision, estimateWaitSeconds } from "../lib/queue.ts";
-import { DynamoQueueRepo, type QueueRepo } from "../lib/queue-repository.ts";
+import { ADMISSION_WINDOW_SECONDS, admitDecision, estimateWaitSeconds, type QueueEntry } from "../lib/queue.ts";
+import { DynamoQueueRepo, type QueueHead, type QueueRepo } from "../lib/queue-repository.ts";
 import { AUDIENCE, ISSUER, TOKEN_TTL_SECONDS, issueToken, type DerSigner } from "../lib/token.ts";
 import { EVENT_ID } from "../lib/validate.ts";
 import type { BuyerContext } from "./session.ts";
@@ -82,9 +82,10 @@ export function makeQueueHandler(deps: QueueDeps) {
     const buyerId = event.requestContext.authorizer?.lambda?.buyerId;
     if (!buyerId) return error(401, "UNAUTHENTICATED", "No buyer on this request");
 
-    const [head, entry] = await Promise.all([repo.getHead(eventId), repo.getEntry(eventId, buyerId)]);
-    if (!head) return error(404, "NO_QUEUE", `Event ${eventId} has no waiting room`);
+    const [read, entry] = await Promise.all([repo.getHead(eventId), repo.getEntry(eventId, buyerId)]);
+    if (!read) return error(404, "NO_QUEUE", `Event ${eventId} has no waiting room`);
     if (!entry) return error(404, "NOT_IN_LINE", "Not in line for this event yet. If you just joined, try again in a second.");
+    const head = await fastLane(eventId, read, entry);
 
     const renewed = await renewIfExpiring(event, buyerId);
     return json(200, {
@@ -97,6 +98,20 @@ export function makeQueueHandler(deps: QueueDeps) {
       yourTurn: entry.position <= head.nowServing,
       ...(renewed ?? {}),
     });
+  }
+
+  // The fast lane: the buyer at the FRONT of an open, quiet line doesn't wait for the ticker's next run.
+  // One conditional write (now serving must still be what we read), made only for the person at the front,
+  // so a crowd can't turn it into a hot spot; and only when the last admission was at least 1/rate seconds
+  // ago, so the admission rate still holds. Primary region only: the line must have exactly one writer.
+  async function fastLane(eventId: string, head: QueueHead, entry: QueueEntry): Promise<QueueHead> {
+    if (regionRole() !== "primary") return head;
+    const t = now();
+    const gap = Math.max(1, Math.ceil(1 / Math.max(head.ratePerSecond, 1)));
+    if (!head.open || entry.position !== head.nowServing + 1 || t - head.updatedAt < gap) return head;
+    if (!(await repo.advanceHead(eventId, head.nowServing, entry.position, t))) return head; // someone else moved it
+    log({ outcome: "fast_lane", eventId, position: entry.position });
+    return { ...head, nowServing: entry.position, updatedAt: t };
   }
 
   // A fresh token for the same buyer when theirs is close to expiring (null when it isn't, or can't be read)
@@ -127,8 +142,9 @@ export function makeQueueHandler(deps: QueueDeps) {
     if (!buyerId) return error(401, "UNAUTHENTICATED", "No buyer on this request");
 
     const t = now();
-    const [head, entry] = await Promise.all([repo.getHead(eventId), repo.getEntry(eventId, buyerId)]);
-    if (!head) return error(404, "NO_QUEUE", `Event ${eventId} has no waiting room`);
+    const [read, entry] = await Promise.all([repo.getHead(eventId), repo.getEntry(eventId, buyerId)]);
+    if (!read) return error(404, "NO_QUEUE", `Event ${eventId} has no waiting room`);
+    const head = entry ? await fastLane(eventId, read, entry) : read;
 
     const decision = admitDecision(entry, head.nowServing, t);
     if (decision === "NOT_IN_LINE" || !entry) return error(404, "NOT_IN_LINE", "Not in line for this event");
