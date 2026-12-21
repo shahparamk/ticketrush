@@ -1,5 +1,6 @@
 // Live seat-map check: watch an event in BOTH regions, hold a seat in the primary, and expect the change to
 // arrive on both sockets (the standby's through Global Tables replication); then release it and expect "available".
+// With the waiting room open, the buyer first goes through the line and collects an admission pass (holds need it).
 // No dependencies (Node 24 has fetch and WebSocket built in).
 // Usage: node scripts/live-check.ts <apiUrl> <wssPrimary> <wssStandby> [eventId=demo-boston] [seatId=J07]
 const [apiArg, wssPrimary, wssStandby, eventId = "demo-boston", seatId = "J07"] = process.argv.slice(2);
@@ -44,6 +45,30 @@ async function waitFor(v: Viewer, status: string, since: number, timeoutMs: numb
   return null;
 }
 
+// An open waiting room: join (the body carries our own token), wait for our turn, collect a pass.
+// Not open (or none): no pass, as before.
+async function admissionPass(token: string): Promise<string | undefined> {
+  const status = await fetch(`${api}/events/${eventId}/queue`);
+  if (status.status !== 200 || !((await status.json()) as { open?: boolean }).open) return undefined;
+  const auth = { authorization: `Bearer ${token}` };
+  const join = await fetch(`${api}/events/${eventId}/queue`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ eventId, token }),
+  });
+  if (join.status !== 200) throw new Error(`joining the waiting room failed: HTTP ${join.status}`);
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    const me = await fetch(`${api}/events/${eventId}/queue/me`, { headers: auth });
+    if (me.status === 200 && ((await me.json()) as { yourTurn?: boolean }).yourTurn) {
+      const admit = await fetch(`${api}/events/${eventId}/queue/admit`, { method: "POST", headers: auth });
+      if (admit.status === 200) return ((await admit.json()) as { pass: string }).pass;
+    }
+    await sleep(2000);
+  }
+  throw new Error("not admitted from the waiting room within 120 s");
+}
+
 const primary = await watch(wssPrimary, "primary (us-east-1)");
 const standby = await watch(wssStandby, "standby (us-west-2)");
 await sleep(500); // let the connections be recorded
@@ -51,11 +76,13 @@ await sleep(500); // let the connections be recorded
 const session = (await (await fetch(`${api}/session`, { method: "POST" })).json()) as { token?: string };
 if (!session.token) throw new Error("no token");
 const auth = { authorization: `Bearer ${session.token}` };
+const pass = await admissionPass(session.token);
+if (pass) console.log("went through the waiting room and got an admission pass");
 
 const t0 = Date.now();
 const hold = await fetch(`${api}/events/${eventId}/seats/${seatId}/hold`, {
   method: "POST",
-  headers: { ...auth, "idempotency-key": `live-${crypto.randomUUID().slice(0, 12)}` },
+  headers: { ...auth, ...(pass ? { "x-admission-pass": pass } : {}), "idempotency-key": `live-${crypto.randomUUID().slice(0, 12)}` },
 });
 if (hold.status !== 201) throw new Error(`hold ${seatId} failed: HTTP ${hold.status}`);
 const heldPrimary = await waitFor(primary, "held", t0, 8000);

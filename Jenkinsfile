@@ -61,6 +61,26 @@ pipeline {
           script { tfInit() }
           sh 'terraform apply -input=false -lock-timeout=60s tfplan'
 
+          // The waiting room: with the switch on, every buyer goes through the line, so it must be OPEN.
+          // Only "open" is set; the position counter and now serving are never reset, and a rate already
+          // chosen (npm run queue -- open <event> <rate>) is kept.
+          sh '''
+            set -eu
+            if [ "$(terraform output -raw admission_required)" = "true" ]; then
+              now=$(date +%s)
+              printf '{":true":{"BOOL":true},":rate":{"N":"50"},":now":{"N":"%s"},":zero":{"N":"0"}}' "$now" > queue-open.json
+              aws dynamodb update-item --table-name "$(terraform output -json tables | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).queue))')" \
+                --key '{"eventId":{"S":"demo-boston"},"buyerId":{"S":"#head"}}' \
+                --update-expression "SET #open = :true, ratePerSecond = if_not_exists(ratePerSecond, :rate), nowServing = if_not_exists(nowServing, :zero), updatedAt = if_not_exists(updatedAt, :now)" \
+                --expression-attribute-names '{"#open":"open"}' \
+                --expression-attribute-values file://queue-open.json
+              rm -f queue-open.json
+              echo "WAITING ROOM: open for demo-boston (admission required)"
+            else
+              echo "WAITING ROOM: switch off, holds and checkouts need no pass"
+            fi
+          '''
+
           // The buyer site: its config comes from the Terraform outputs, so it always points at the real APIs
           sh '''
             set -eu
@@ -72,7 +92,8 @@ pipeline {
             api=$(terraform output -raw ticketing_url_primary)
             ws=$(terraform output -raw live_url_primary)
 
-            printf '{"apiUrl":"%s","wsUrl":"%s","eventId":"demo-boston","eventName":"Demo night","venue":"Harbor Hall, Boston","date":"Saturday 19 December 2026, doors at 7 pm"}\\n' "$api" "$ws" > "$site/config.json"
+            waiting=$(terraform output -raw admission_required) # the SAME switch that makes the API require a pass
+            printf '{"apiUrl":"%s","wsUrl":"%s","eventId":"demo-boston","eventName":"Demo night","venue":"Harbor Hall, Boston","date":"Saturday 19 December 2026, doors at 7 pm","waitingRoom":%s}\\n' "$api" "$ws" "$waiting" > "$site/config.json"
 
             # Hashed build files never change, so they're cached for a year; index.html and config.json never are
             aws s3 sync "$site/assets" "s3://$bucket/assets" --only-show-errors --cache-control "public,max-age=31536000,immutable"
@@ -120,7 +141,7 @@ pipeline {
               want="$1"; shift
               got=$(curl -s -o /dev/null -w '%{http_code}' "$@")
               if [ "$got" != "$want" ]; then echo "expected HTTP $want, got $got for: $*"; exit 1; fi
-              echo "HTTP $got as expected for: $(echo "$*" | sed 's/Bearer [^ ]*/Bearer ***/g')"
+              echo "HTTP $got as expected for: $(echo "$*" | sed 's/Bearer [^ ]*/Bearer ***/g; s/X-Admission-Pass:[^ ]*/X-Admission-Pass:***/g')"
             }
 
             # Prints one field of a JSON response
@@ -130,6 +151,29 @@ pipeline {
 
             p=$(terraform output -raw ticketing_url_primary)
             s=$(terraform output -raw ticketing_url_secondary)
+
+            # The waiting room: with the switch on, holds and checkouts need an admission pass. A smoke buyer joins
+            # the line (the body carries its own token), waits for its turn (at the front of a quiet line the fast
+            # lane lets it straight in) and collects a pass. With the switch off, no pass is sent.
+            waiting=$(terraform output -raw admission_required)
+            get_pass() {
+              body=$(printf '{"eventId":"demo-boston","token":"%s"}' "$1")
+              curl -fsS -o /dev/null -X POST -H "Authorization: Bearer $1" -H "content-type: application/json" -d "$body" "$p/events/demo-boston/queue"
+              for i in $(seq 1 60); do
+                turn=$(curl -s -H "Authorization: Bearer $1" "$p/events/demo-boston/queue/me" | field yourTurn)
+                if [ "$turn" = "true" ]; then
+                  curl -fsS -X POST -H "Authorization: Bearer $1" "$p/events/demo-boston/queue/admit" | field pass
+                  return 0
+                fi
+                sleep 2
+              done
+              echo "not admitted from the waiting room within 120 s" >&2
+              return 1
+            }
+            # "-H X-Admission-Pass:<pass>" (no space, so it can be passed unquoted), or nothing when the switch is off
+            pass_args() {
+              if [ "$waiting" = "true" ]; then echo "-H X-Admission-Pass:$(get_pass "$1")"; fi
+            }
 
             check "$(terraform output -raw hello_url_primary)"   us-east-1 -
             check "$(terraform output -raw hello_url_secondary)" us-west-2 -
@@ -149,31 +193,42 @@ pipeline {
             # Holds: hold J10 in the primary, replay with the same key, a second buyer is refused,
             # the seat shows as held, release it; the standby refuses writes
             token2=$(curl -fsS -X POST "$p/session" | field token)
+            P1=$(pass_args "$token")
+            P2=$(pass_args "$token2")
+            if [ "$waiting" = "true" ]; then
+              [ -n "$P1" ] && [ -n "$P2" ] || { echo "smoke buyers got no admission pass"; exit 1; }
+              echo "two smoke buyers went through the waiting room and got admission passes"
+            fi
             key="smoke-$(date +%s)-$$"
             hold="$p/events/demo-boston/seats/J10/hold"
 
             expect_status 401 -X POST -H "Idempotency-Key: $key" "$hold"
-            expect_status 201 -X POST -H "Authorization: Bearer $token"  -H "Idempotency-Key: $key" "$hold"
-            replayed=$(curl -s -o /dev/null -D - -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: $key" "$hold" | tr -d '\\r' | grep -i '^idempotent-replayed: true' || true)
+            if [ "$waiting" = "true" ]; then
+              # The pass is enforced: no pass is refused at the edge (401), another buyer's pass by the authorizer (403)
+              expect_status 401 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${key}-np" "$hold"
+              expect_status 403 -X POST -H "Authorization: Bearer $token" $P2 -H "Idempotency-Key: ${key}-op" "$hold"
+            fi
+            expect_status 201 -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: $key" "$hold"
+            replayed=$(curl -s -o /dev/null -D - -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: $key" "$hold" | tr -d '\\r' | grep -i '^idempotent-replayed: true' || true)
             if [ -z "$replayed" ]; then echo "expected an idempotent replay"; exit 1; fi
             echo "same Idempotency-Key replayed the original answer"
-            expect_status 409 -X POST -H "Authorization: Bearer $token2" -H "Idempotency-Key: ${key}-b" "$hold"
+            expect_status 409 -X POST -H "Authorization: Bearer $token2" $P2 -H "Idempotency-Key: ${key}-b" "$hold"
 
             status=$(curl -fsS "$p/events/demo-boston/seats" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(JSON.parse(s).seats.find(x=>x.seatId==="J10").status)})')
             if [ "$status" != "held" ]; then echo "expected J10 held, got $status"; exit 1; fi
             echo "seat map shows J10 held"
 
             expect_status 200 -X DELETE -H "Authorization: Bearer $token" "$hold"
-            expect_status 503 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${key}-s" "$s/events/demo-boston/seats/J10/hold"
+            expect_status 503 -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: ${key}-s" "$s/events/demo-boston/seats/J10/hold"
 
             # Checkout through the API: hold J08 + J09, check out with a card that is ALWAYS declined (so the demo
             # event's seats always come back), poll until the saga finishes, check the seats were released;
             # another buyer can't see the order; the standby refuses checkouts
             ckey="smoke-co-$(date +%s)-$$"
             for seat in J08 J09; do
-              expect_status 201 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${ckey}-$seat" "$p/events/demo-boston/seats/$seat/hold"
+              expect_status 201 -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: ${ckey}-$seat" "$p/events/demo-boston/seats/$seat/hold"
             done
-            orderId=$(curl -fsS -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: $ckey" -H "content-type: application/json" \
+            orderId=$(curl -fsS -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: $ckey" -H "content-type: application/json" \
               -d '{"eventId":"demo-boston","seatIds":["J08","J09"],"cardToken":"tok_decline"}' "$p/orders" | field orderId)
             if [ -z "$orderId" ]; then echo "checkout was not accepted"; exit 1; fi
             echo "checkout accepted: $orderId"
@@ -193,7 +248,7 @@ pipeline {
             echo "seats J08 + J09 were released by the saga"
 
             expect_status 404 -H "Authorization: Bearer $token2" "$p/orders/$orderId"
-            expect_status 503 -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: ${ckey}-s" -H "content-type: application/json" \
+            expect_status 503 -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: ${ckey}-s" -H "content-type: application/json" \
               -d '{"eventId":"demo-boston","seatIds":["J08"],"cardToken":"tok_decline"}' "$s/orders"
 
             # Live seat map: both regions accept a WebSocket for a valid event and refuse an invalid one
