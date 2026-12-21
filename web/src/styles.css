@@ -136,6 +136,22 @@ button, input { font: inherit; }
 .failed h2 { margin: 0 0 8px; font-family: var(--display); font-weight: 700; font-size: 2.1rem; line-height: 1.05; }
 .failed .order-id { margin: 0 0 20px; color: var(--lilac); }
 
+/* Waiting room */
+.queue-step { display: grid; justify-items: center; padding-top: 8px; }
+.queue-panel { width: min(100%, 560px); padding: 32px 28px; border-radius: 22px; background: var(--velvet-2); text-align: center; }
+.queue-panel h2 { margin: 0 0 10px; font-family: var(--display); font-weight: 700; font-size: 2rem; line-height: 1.05; }
+.queue-panel .cta { width: auto; min-width: 220px; }
+.queue-label { margin: 0; color: var(--lilac); font-size: 0.92rem; }
+.queue-number { margin: 4px 0 18px; font-family: var(--display); font-weight: 800; font-size: clamp(3.4rem, 12vw, 5.5rem); line-height: 0.9; color: var(--marquee); }
+.queue-facts { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 32px; margin: 0 0 18px; }
+.queue-facts dt { color: var(--lilac); font-size: 0.82rem; }
+.queue-facts dd { margin: 0; font-family: var(--display); font-weight: 700; font-size: 1.45rem; }
+.queue-bar { height: 6px; margin: 0 0 18px; border-radius: 3px; background: var(--velvet-3); overflow: hidden; }
+.queue-bar div { height: 100%; background: var(--marquee); transition: width 1.5s ease-out; }
+.queue-crowd { margin: 18px 0 0; padding-top: 14px; border-top: 1px solid var(--velvet-3); color: var(--lilac); font-size: 0.85rem; }
+.window { margin: -8px 0 18px; color: var(--marquee); font-size: 0.92rem; }
+.window.low { color: var(--signal); }
+
 footer { margin-top: 44px; font-size: 0.82rem; color: var(--lilac); text-align: center; }
 .fatal { padding: 24px; }
 
@@ -155,5 +171,5 @@ footer { margin-top: 44px; font-size: 0.82rem; color: var(--lilac); text-align: 
 }
 @media (prefers-reduced-motion: reduce) {
   .ticket, .seat.flash { animation: none; }
-  .seat, .timer .bar div { transition: none; }
+  .seat, .timer .bar div, .queue-bar div { transition: none; }
 }

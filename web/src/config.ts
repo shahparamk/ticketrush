@@ -6,6 +6,9 @@ export interface AppConfig {
   eventName?: string;
   venue?: string;
   date?: string;
+  // The waiting room. Written by Jenkins from the same Terraform switch (admission_required) that makes the
+  // API require a pass, so the site and the API can never disagree. Missing = off.
+  waitingRoom?: boolean;
 }
 
 export async function loadConfig(): Promise<AppConfig> {
