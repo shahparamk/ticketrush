@@ -10,9 +10,9 @@
 # write and silently drop the other (lost or duplicate positions). Phase 6's failover flip moves them.
 
 variable "admission_required" {
-  description = "The waiting-room switch: when true, holds and checkouts need an admission pass. Keep false until the buyer site has its queue screen (5b)."
+  description = "The waiting-room switch: when true, every buyer goes through the line (holds and checkouts need an admission pass, the site shows the queue screen, and Jenkins keeps the waiting room open)"
   type        = bool
-  default     = false
+  default     = true # always on (5b): an empty line costs ~nothing (the ticker stops) and the fast lane lets a lone buyer straight in
 }
 
 locals {
@@ -296,4 +296,9 @@ resource "aws_cloudwatch_metric_alarm" "queue_joins_dlq" {
 
 output "queue_join_queue" {
   value = aws_sqs_queue.joins.name
+}
+
+# Jenkins writes this into the site's config.json, so the site and the API always agree
+output "admission_required" {
+  value = var.admission_required
 }

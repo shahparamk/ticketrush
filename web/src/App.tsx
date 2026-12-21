@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Api, ApiError, type OrderView, type SeatDto } from "./api";
 import type { AppConfig } from "./config";
 import { useLiveSeats, type LiveStatus, type SeatChange } from "./live";
+import { Queue } from "./Queue";
 import { Legend, SeatMap, type SeatView } from "./SeatMap";
 
-type Step = "seats" | "pay" | "ticket";
+type Step = "queue" | "seats" | "pay" | "ticket";
 
 const MAX_SEATS = 4;
 const PRICE_CENTS = 7500; // the price the server charges per seat
@@ -25,6 +26,9 @@ const ERRORS: Record<string, string> = {
   HOLD_EXPIRING: "One of your holds is about to run out. Release it and select it again.",
   SEAT_NOT_HELD_BY_YOU: "One of your holds ran out. Pick your seats again.",
   HTTP_429: "Lots of people are booking right now. Try again in a moment.",
+  ADMISSION_EXPIRED: "Your 10-minute shopping window has ended.",
+  ADMISSION_REQUIRED: "Please wait in line first.",
+  PASS_FOR_ANOTHER_EVENT: "Your place in line is for a different event.",
 };
 
 const REASONS: Record<string, string> = {
@@ -55,7 +59,9 @@ export function App({ config }: { config: AppConfig }) {
   const venue = config.venue ?? "Harbor Hall, Boston";
   const date = config.date ?? "";
 
-  const [step, setStep] = useState<Step>("seats");
+  const waitingRoom = config.waitingRoom === true;
+  const [step, setStep] = useState<Step>(waitingRoom ? "queue" : "seats");
+  const [passUntil, setPassUntil] = useState<number | null>(null); // when this buyer's shopping window ends
   const [seats, setSeats] = useState<Map<string, SeatDto>>(new Map());
   const [region, setRegion] = useState("");
   const [mine, setMine] = useState<Map<string, number>>(new Map()); // seatId -> when my hold ends
@@ -83,9 +89,12 @@ export function App({ config }: { config: AppConfig }) {
     }
   }, [api, config.eventId]);
 
+  // Buyers waiting in line don't load the map (or open a WebSocket) until it's their turn:
+  // 50,000 people in line must not mean 50,000 seat-map readers
+  const inQueue = step === "queue";
   useEffect(() => {
-    void loadSeats();
-  }, [loadSeats]);
+    if (!inQueue) void loadSeats();
+  }, [loadSeats, inQueue]);
 
   const applyChanges = useCallback((changes: SeatChange[]) => {
     setSeats((prev) => {
@@ -109,7 +118,7 @@ export function App({ config }: { config: AppConfig }) {
     );
   }, []);
 
-  const live = useLiveSeats(config.wsUrl, config.eventId, applyChanges, loadSeats);
+  const live = useLiveSeats(inQueue ? undefined : config.wsUrl, config.eventId, applyChanges, loadSeats);
 
   // Forget my holds once they run out
   useEffect(() => {
@@ -121,6 +130,15 @@ export function App({ config }: { config: AppConfig }) {
       return next;
     });
   }, [now]);
+
+  // The shopping window ended (and no payment is running): back to the line, which explains what happened
+  useEffect(() => {
+    if (waitingRoom && passUntil !== null && now >= passUntil && (step === "seats" || step === "pay") && !checkingOut) {
+      setPassUntil(null);
+      setMine(new Map());
+      setStep("queue");
+    }
+  }, [waitingRoom, passUntil, now, step, checkingOut]);
 
   // Holds ran out while choosing how to pay: back to the seat map
   useEffect(() => {
@@ -213,6 +231,13 @@ export function App({ config }: { config: AppConfig }) {
   function startOver() {
     setOrder(null);
     setNotice("");
+    // Still inside the shopping window: book more right away; otherwise, back to the line
+    setStep(waitingRoom && (passUntil === null || passUntil <= now) ? "queue" : "seats");
+  }
+
+  function admitted(expiresAt: number) {
+    setPassUntil(expiresAt);
+    setNotice("");
     setStep("seats");
   }
 
@@ -220,6 +245,7 @@ export function App({ config }: { config: AppConfig }) {
   const totalCents = mine.size * PRICE_CENTS;
   const earliest = myList.length ? Math.min(...myList.map(([, until]) => until)) : 0;
   const left = earliest - now;
+  const windowLeft = passUntil === null ? null : passUntil - now;
 
   return (
     <div className="page">
@@ -240,7 +266,15 @@ export function App({ config }: { config: AppConfig }) {
         <p className={`live ${live === "live" ? "on" : live === "off" ? "" : "wait"}`}>{LIVE_LABEL[live]}</p>
       </header>
 
-      <Steps step={step} />
+      <Steps step={step} waitingRoom={waitingRoom} />
+
+      {step === "queue" && <Queue api={api} eventId={config.eventId} onAdmitted={admitted} />}
+
+      {windowLeft !== null && (step === "seats" || step === "pay") && (
+        <p className={`window${windowLeft < 120 ? " low" : ""}`} role="status">
+          Your shopping window: {countdown(windowLeft)} left to choose and pay
+        </p>
+      )}
 
       {step === "seats" && (
         <main className="seats-step">
@@ -404,8 +438,9 @@ export function App({ config }: { config: AppConfig }) {
   );
 }
 
-function Steps({ step }: { step: Step }) {
+function Steps({ step, waitingRoom }: { step: Step; waitingRoom: boolean }) {
   const steps: Array<[Step, string]> = [
+    ...(waitingRoom ? ([["queue", "Wait in line"]] as Array<[Step, string]>) : []),
     ["seats", "Choose seats"],
     ["pay", "Pay"],
     ["ticket", "Your ticket"],

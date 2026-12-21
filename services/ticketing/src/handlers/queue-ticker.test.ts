@@ -17,7 +17,7 @@ function clock(start: number) {
   };
 }
 
-test("now serving rises at the set rate, then stops at the end of the line", async () => {
+test("now serving rises at the set rate, stops at the end of the line, and the ticker stops with it", async () => {
   const repo = new FakeQueueRepo();
   repo.heads.set("demo-night", { nowServing: 0, open: true, ratePerSecond: 10, updatedAt: 1_000 });
   repo.tails.set("demo-night", 50);
@@ -25,7 +25,7 @@ test("now serving rises at the set rate, then stops at the end of the line", asy
   const summary = await makeTicker({ repo, eventIds: ["demo-night"], now: c.now, sleep: c.sleep })();
   assert.equal((await repo.getHead("demo-night"))?.nowServing, 50); // 20, 40, then clamped to 50
   assert.deepEqual(summary.advanced, { "demo-night": { from: 0, to: 50 } });
-  assert.equal(summary.ticks, 28); // every 2 s from 0 to 54 s, then it stops before the next run
+  assert.equal(summary.ticks, 5); // 0, 2, 4, 6 s (now at the end of the line), then 8 s: nobody waiting, so it stops
 });
 
 test("after a quiet spell, at most 5 seconds' worth of buyers are let in at once", async () => {
@@ -46,6 +46,16 @@ test("with no open queue, the ticker returns at once", async () => {
   assert.equal(summary.ticks, 1);
   assert.equal(c.sleeps(), 0);
   assert.equal((await repo.getHead("demo-night"))?.nowServing, 0);
+});
+
+test("an open queue with nobody waiting returns at once (an always-open waiting room is cheap while quiet)", async () => {
+  const repo = new FakeQueueRepo();
+  repo.heads.set("demo-night", { nowServing: 8, open: true, ratePerSecond: 50, updatedAt: 0 });
+  repo.tails.set("demo-night", 8);
+  const c = clock(1_000);
+  const summary = await makeTicker({ repo, eventIds: ["demo-night"], now: c.now, sleep: c.sleep })();
+  assert.equal(summary.ticks, 1);
+  assert.equal(c.sleeps(), 0);
 });
 
 test("an unknown event or a failing read doesn't stop the other queues", async () => {
