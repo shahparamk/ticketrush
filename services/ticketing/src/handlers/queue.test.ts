@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { makeQueueHandler } from "./queue.ts";
 import { verifyAdmissionPass } from "../lib/admission.ts";
+import { AUDIENCE, ISSUER, issueToken, verifyToken, type DerSigner } from "../lib/token.ts";
 import { FakeQueueRepo } from "../lib/queue-repository.fake.ts";
-import type { DerSigner } from "../lib/token.ts";
 
 const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const sign: DerSigner = async (d) => cryptoSign("sha256", d, privateKey);
@@ -15,12 +15,15 @@ const ME = "GET /events/{eventId}/queue/me";
 const ADMIT = "POST /events/{eventId}/queue/admit";
 
 type Handler = ReturnType<typeof makeQueueHandler>;
-const request = (routeKey: string, buyerId?: string, eventId = "demo-night") =>
+const request = (routeKey: string, buyerId?: string, eventId = "demo-night", authorization?: string) =>
   ({
     routeKey,
     pathParameters: { eventId },
+    headers: authorization ? { authorization } : {},
     requestContext: buyerId ? { authorizer: { lambda: { buyerId, tokenId: "tok" } } } : {},
   }) as unknown as Parameters<Handler>[0];
+// A buyer token expiring at `exp` (the clock in these tests starts at 10,000)
+const tokenUntil = (exp: number, sub = BUYER) => issueToken(sign, { iss: ISSUER, aud: AUDIENCE, sub, iat: 9_000, exp, jti: "old-tok" });
 const body = (res: { body?: string }) => JSON.parse(res.body ?? "{}");
 
 function setup(opts: { nowServing?: number; open?: boolean; role?: string } = {}) {
@@ -66,6 +69,32 @@ test("me: position, people ahead, and an estimated wait", async () => {
   await repo.addEntry("demo-night", BUYER, 351, 0);
   const b = body(await handler(request(ME, BUYER)));
   assert.deepEqual([b.position, b.ahead, b.estimatedWaitSeconds, b.yourTurn], [351, 250, 6, false]); // 251 to go at 50/s
+});
+
+test("me: a token with plenty of time left is not renewed", async () => {
+  const { repo, handler } = setup();
+  await repo.addEntry("demo-night", BUYER, 351, 0);
+  const b = body(await handler(request(ME, BUYER, "demo-night", `Bearer ${await tokenUntil(11_000)}`))); // 16 min left
+  assert.equal(b.token, undefined);
+});
+
+test("me: a token about to expire is renewed for the SAME buyer, so a long wait keeps its place", async () => {
+  const { repo, handler } = setup();
+  await repo.addEntry("demo-night", BUYER, 351, 0);
+  const b = body(await handler(request(ME, BUYER, "demo-night", `Bearer ${await tokenUntil(10_300)}`))); // 5 min left
+  assert.equal(b.tokenExpiresAt, 10_000 + 30 * 60);
+  const verified = verifyToken(b.token, publicKey, 10_000);
+  assert.equal(verified.ok, true);
+  if (verified.ok) assert.equal(verified.claims.sub, BUYER);
+  assert.equal(b.position, 351); // still the same place in line
+});
+
+test("me: a token belonging to someone else is never renewed", async () => {
+  const { repo, handler } = setup();
+  await repo.addEntry("demo-night", BUYER, 351, 0);
+  const other = "00000002-0000-4000-8000-000000000000";
+  const b = body(await handler(request(ME, BUYER, "demo-night", `Bearer ${await tokenUntil(10_300, other)}`)));
+  assert.equal(b.token, undefined);
 });
 
 test("admit: before your turn it's 409, and nothing is recorded", async () => {
