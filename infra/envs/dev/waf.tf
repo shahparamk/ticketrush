@@ -26,6 +26,13 @@ resource "aws_wafv2_web_acl" "edge" {
   description = "TicketRush buyer site and API: per-IP rate limit, AWS common rules, known bad inputs"
   scope       = "CLOUDFRONT" # web ACLs for CloudFront live in us-east-1, the default provider here
 
+  # Switching WAF off must DETACH it from the distribution before deleting it. Terraform's default order is
+  # destroy first, then update the resources that use it, and AWS refuses to delete an attached web ACL
+  # (WAFAssociatedItemException, Day 16). create_before_destroy reverses that order: update first, destroy after.
+  lifecycle {
+    create_before_destroy = true
+  }
+
   default_action {
     allow {}
   }
