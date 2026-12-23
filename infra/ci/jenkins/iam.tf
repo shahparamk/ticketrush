@@ -354,6 +354,19 @@ data "aws_iam_policy_document" "jenkins_deploy" {
       "arn:aws:cloudfront::${var.account_id}:distribution/*",
       "arn:aws:cloudfront::${var.account_id}:origin-access-control/*",
       "arn:aws:cloudfront::${var.account_id}:response-headers-policy/*",
+      "arn:aws:cloudfront::${var.account_id}:cache-policy/*", # Phase 5c: the waiting-room status's 1 s cache
+      "arn:aws:cloudfront::${var.account_id}:function/*",     # Phase 5c: strips /api before API Gateway
+    ]
+  }
+
+  # AWS WAF (Phase 5c, switchable): only ticketrush-dev-* web ACLs for CloudFront (global scope, us-east-1),
+  # and reading the AWS managed rule groups they use
+  statement {
+    sid     = "ManageTicketRushWebAcls"
+    actions = ["wafv2:*"]
+    resources = [
+      "arn:aws:wafv2:us-east-1:${var.account_id}:global/webacl/ticketrush-dev-*/*",
+      "arn:aws:wafv2:us-east-1:${var.account_id}:global/managedruleset/*/*",
     ]
   }
   # Certificates: may only be REQUESTED for the site's own name

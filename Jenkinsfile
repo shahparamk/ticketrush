@@ -89,7 +89,7 @@ pipeline {
             bucket=$(terraform output -raw site_bucket)
             dist=$(terraform output -raw site_distribution_id)
             url=$(terraform output -raw site_url)
-            api=$(terraform output -raw ticketing_url_primary)
+            api=$(terraform output -raw api_edge_url) # Phase 5c: the API through CloudFront, same origin as the site
             ws=$(terraform output -raw live_url_primary)
 
             waiting=$(terraform output -raw admission_required) # the SAME switch that makes the API require a pass
@@ -151,6 +151,7 @@ pipeline {
 
             p=$(terraform output -raw ticketing_url_primary)
             s=$(terraform output -raw ticketing_url_secondary)
+            edge=$(terraform output -raw api_edge_url)
 
             # The waiting room: with the switch on, holds and checkouts need an admission pass. A smoke buyer joins
             # the line (the body carries its own token), waits for its turn (at the front of a quiet line the fast
@@ -179,6 +180,19 @@ pipeline {
             check "$(terraform output -raw hello_url_secondary)" us-west-2 -
             check "$p/events/demo-boston/seats" us-east-1 100
             check "$s/events/demo-boston/seats" us-west-2 100
+
+            # The API through CloudFront (what the site uses): it answers, and the waiting room's status is served
+            # from the edge cache (1 s). Two requests close together; a different edge server can miss, so try a few times.
+            check "$edge/events/demo-boston/seats" us-east-1 100
+            hit=""
+            for i in 1 2 3 4 5; do
+              curl -s -o /dev/null "$edge/events/demo-boston/queue"
+              cached=$(curl -s -o /dev/null -D - "$edge/events/demo-boston/queue" | tr -d '\\r' | grep -i '^x-cache:' || true)
+              case "$cached" in *Hit*) hit="$cached"; break ;; esac
+              sleep 1
+            done
+            if [ -z "$hit" ]; then echo "the queue status was never served from the CloudFront cache"; exit 1; fi
+            echo "EDGE CHECK: PASS (the API answers through CloudFront; queue status from the edge cache: $hit)"
 
             # Buyer tokens: issued in the PRIMARY, accepted in BOTH regions (one multi-Region signing key)
             token=$(curl -fsS -X POST "$p/session" | field token)
@@ -220,6 +234,11 @@ pipeline {
 
             expect_status 200 -X DELETE -H "Authorization: Bearer $token" "$hold"
             expect_status 503 -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: ${key}-s" "$s/events/demo-boston/seats/J10/hold"
+
+            # Through CloudFront too: the token, the admission pass and the idempotency key must all reach the API
+            expect_status 201 -X POST -H "Authorization: Bearer $token" $P1 -H "Idempotency-Key: ${key}-edge" "$edge/events/demo-boston/seats/J06/hold"
+            expect_status 200 -X DELETE -H "Authorization: Bearer $token" "$edge/events/demo-boston/seats/J06/hold"
+            echo "EDGE HOLD: PASS (token, admission pass and idempotency key all passed through CloudFront)"
 
             # Checkout through the API: hold J08 + J09, check out with a card that is ALWAYS declined (so the demo
             # event's seats always come back), poll until the saga finishes, check the seats were released;
