@@ -245,13 +245,16 @@ resource "aws_lambda_function" "queue_worker" {
   depends_on = [aws_iam_role_policy.queue_worker]
 }
 
-# Lambda polls the join queue and hands the assigner up to 100 joins at a time (waiting at most 1 s to fill a
-# batch). Only failed messages are retried (ReportBatchItemFailures), and at most 5 batches run at once.
+# Lambda polls the join queue and hands the assigner up to 10 joins at a time, AS SOON AS they arrive.
+# Measured (Day 16): with a batching window (it was 100 joins / 1 s), a quiet queue took ~20 s from join to
+# place, every time. AWS documents this: with a batch window and very low traffic, Lambda may wait up to 20 s
+# before invoking, even with a window under 20 s. No window = no wait; a batch over 10 needs a window, so 10.
+# Only failed messages are retried (ReportBatchItemFailures), and at most 5 batches run at once.
 resource "aws_lambda_event_source_mapping" "queue_joins" {
   event_source_arn                   = aws_sqs_queue.joins.arn
   function_name                      = aws_lambda_function.queue_worker["assigner"].arn
-  batch_size                         = 100
-  maximum_batching_window_in_seconds = 1
+  batch_size                         = 10
+  maximum_batching_window_in_seconds = 0
   function_response_types            = ["ReportBatchItemFailures"]
 
   scaling_config {
