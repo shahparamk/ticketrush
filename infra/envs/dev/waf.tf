@@ -1,6 +1,8 @@
 # AWS WAF in front of the buyer site and the API (Phase 5c). SWITCHABLE, OFF by default, because it costs money
 # while it exists: about $5/month for the web ACL + $1/month per rule (3 here) + $0.60 per million requests,
 # roughly $0.27 a day. Turn it on for the load test and for demos: terraform plan -var waf_enabled=true.
+# Proven both ways (Day 16): on -> web ACL attached, a request without a User-Agent got 403, every smoke test passed;
+# off -> web ACL detached and deleted, every smoke test passed.
 #   1. per-IP rate limit: more than var.waf_rate_limit requests in 60 s from one address is blocked
 #   2. AWS common rule set: well-known attack patterns (bad bots, oversized bodies, common exploits)
 #   3. AWS known bad inputs: request patterns known to exploit software (Log4Shell and similar)
@@ -8,7 +10,7 @@
 variable "waf_enabled" {
   description = "Put AWS WAF in front of the site and the API (costs ~$0.27/day while on; off by default)"
   type        = bool
-  default     = true # ON only to prove the switch (5c); the next PR turns it back off
+  default     = false
 }
 
 variable "waf_rate_limit" {
