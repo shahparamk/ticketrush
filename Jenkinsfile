@@ -194,6 +194,18 @@ pipeline {
             if [ -z "$hit" ]; then echo "the queue status was never served from the CloudFront cache"; exit 1; fi
             echo "EDGE CHECK: PASS (the API answers through CloudFront; queue status from the edge cache: $hit)"
 
+            # AWS WAF (switchable): when it's on, the web ACL must be attached, and it must really block. AWS's common
+            # rules refuse a request with no User-Agent (curl -H "User-Agent:" removes it), while every other check here
+            # (curl and Node, which send one) must still pass.
+            if [ "$(terraform output -raw waf_enabled)" = "true" ]; then
+              acl=$(aws cloudfront get-distribution --id "$(terraform output -raw site_distribution_id)" --query "Distribution.DistributionConfig.WebACLId" --output text)
+              case "$acl" in arn:aws:wafv2:*) ;; *) echo "WAF is on, but the distribution has no web ACL ($acl)"; exit 1 ;; esac
+              expect_status 403 -H "User-Agent:" "$edge/events/demo-boston/seats"
+              echo "WAF CHECK: PASS (web ACL attached; a request without a User-Agent is blocked at the edge)"
+            else
+              echo "WAF CHECK: skipped (waf_enabled = false)"
+            fi
+
             # Buyer tokens: issued in the PRIMARY, accepted in BOTH regions (one multi-Region signing key)
             token=$(curl -fsS -X POST "$p/session" | field token)
             if [ -z "$token" ]; then echo "no token"; exit 1; fi
