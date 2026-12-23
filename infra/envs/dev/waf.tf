@@ -8,7 +8,7 @@
 variable "waf_enabled" {
   description = "Put AWS WAF in front of the site and the API (costs ~$0.27/day while on; off by default)"
   type        = bool
-  default     = false
+  default     = true # ON only to prove the switch (5c); the next PR turns it back off
 }
 
 variable "waf_rate_limit" {
