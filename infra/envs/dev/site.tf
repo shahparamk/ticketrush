@@ -1,10 +1,21 @@
 # The buyer site (Phase 4): https://tickets.paramshah.tech
 # A PRIVATE S3 bucket that only this CloudFront distribution can read (Origin Access Control),
 # a DNS-validated certificate, security headers on every response, and ONE name in the shared zone.
+#
+# Phase 5c: the ticketing API sits behind the SAME distribution, under /api/* (same origin: no CORS preflights).
+#   /api/events/*/queue  the waiting room's public status, cached at the edge for 1 s (the API says max-age=1):
+#                        50,000 buyers polling it cost the API about one request per second per edge location
+#   /api/*               everything else: never cached, every header passed through (tokens, passes, keys)
+# AWS WAF can be switched on in front of all of it (waf.tf).
 
 locals {
   site_domain = "tickets.paramshah.tech"
   site_bucket = "${local.name}-site-${var.account_id}"
+  api_origin  = trimprefix(module.ticketing_primary.base_url, "https://") # the primary region's HTTP API
+
+  # AWS managed CloudFront policies (fixed IDs, the same in every account)
+  managed_caching_disabled       = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled
+  managed_all_viewer_except_host = "b689b0a8-53d0-40ab-baf2-68738e2966ac" # AllViewerExceptHostHeader
 
   # Content-Security-Policy: the page may only run our own code and talk to our own APIs and WebSockets
   site_connect = join(" ", [
@@ -175,6 +186,53 @@ resource "aws_acm_certificate_validation" "site" {
   validation_record_fqdns = [for r in aws_route53_record.site_validation : r.fqdn]
 }
 
+# --- /api/* reaches the API without its prefix: /api/events/x/seats -> /events/x/seats ---
+resource "aws_cloudfront_function" "api_prefix" {
+  name    = "${local.name}-api-prefix"
+  runtime = "cloudfront-js-2.0"
+  comment = "Strips /api from the path before the request reaches API Gateway"
+  publish = true
+  code    = <<-EOT
+    function handler(event) {
+      var request = event.request;
+      if (request.uri === "/api") {
+        request.uri = "/";
+      } else if (request.uri.indexOf("/api/") === 0) {
+        request.uri = request.uri.substring(4);
+      }
+      return request;
+    }
+  EOT
+}
+
+# --- The waiting room's status: cached for as long as the API says (1 s), the same answer for everyone ---
+# The cache key is the path only. Authorization is in it too, but only so CloudFront forwards it on the POST
+# (joining the line) that shares this path; the site's status reads never send it, so they share one entry.
+resource "aws_cloudfront_cache_policy" "queue_status" {
+  name        = "${local.name}-queue-status"
+  comment     = "Waiting-room status: follow the API's Cache-Control (max-age=1); never longer than 1 s"
+  min_ttl     = 0
+  default_ttl = 0
+  max_ttl     = 1
+
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_gzip   = true
+    enable_accept_encoding_brotli = true
+    cookies_config {
+      cookie_behavior = "none"
+    }
+    headers_config {
+      header_behavior = "whitelist"
+      headers {
+        items = ["Authorization"]
+      }
+    }
+    query_strings_config {
+      query_string_behavior = "none"
+    }
+  }
+}
+
 # --- Security headers on every response ---
 resource "aws_cloudfront_response_headers_policy" "site" {
   #checkov:skip=CKV_AWS_259:HSTS is on (1 year); no includeSubDomains/preload, because paramshah.tech is shared and preloading would bind every other subdomain, permanently
@@ -209,8 +267,8 @@ resource "aws_cloudfront_response_headers_policy" "site" {
 
 # --- The distribution ---
 resource "aws_cloudfront_distribution" "site" {
-  #checkov:skip=CKV_AWS_68:AWS WAF in front of the site and the APIs comes with the waiting room (Phase 5)
-  #checkov:skip=CKV2_AWS_47:AWS WAF (including its known-bad-inputs rules) comes with Phase 5
+  #checkov:skip=CKV_AWS_68:AWS WAF is switchable (waf_enabled in waf.tf) and off by default for cost; it is on for load tests and demos
+  #checkov:skip=CKV2_AWS_47:When WAF is on it includes AWS's known-bad-inputs rules (waf.tf); off by default for cost
   #checkov:skip=CKV_AWS_86:CloudFront access logs are a hardening item for later
   #checkov:skip=CKV_AWS_310:A second origin (the standby region's bucket) comes with multi-region failover (Phase 6)
   #checkov:skip=CKV_AWS_374:A public site with no country restrictions
@@ -221,11 +279,61 @@ resource "aws_cloudfront_distribution" "site" {
   is_ipv6_enabled     = true
   http_version        = "http2and3"
   price_class         = "PriceClass_100" # North America and Europe edge locations (the cheapest class)
+  web_acl_id          = var.waf_enabled ? aws_wafv2_web_acl.edge[0].arn : null
 
   origin {
     origin_id                = "site-bucket"
     domain_name              = aws_s3_bucket.site.bucket_regional_domain_name
     origin_access_control_id = aws_cloudfront_origin_access_control.site.id
+  }
+
+  # The primary region's ticketing API (HTTPS only, TLS 1.2)
+  origin {
+    origin_id   = "ticketing-api"
+    domain_name = local.api_origin
+
+    custom_origin_config {
+      http_port              = 80
+      https_port             = 443
+      origin_protocol_policy = "https-only"
+      origin_ssl_protocols   = ["TLSv1.2"]
+    }
+  }
+
+  # The waiting room's status (GET: cached for 1 s) and joining the line (POST: passed through, never cached)
+  ordered_cache_behavior {
+    path_pattern               = "/api/events/*/queue"
+    target_origin_id           = "ticketing-api"
+    viewer_protocol_policy     = "https-only"
+    allowed_methods            = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    cached_methods             = ["GET", "HEAD"]
+    compress                   = true
+    cache_policy_id            = aws_cloudfront_cache_policy.queue_status.id
+    origin_request_policy_id   = local.managed_all_viewer_except_host
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id # HSTS, nosniff, no framing on API answers too
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.api_prefix.arn
+    }
+  }
+
+  # Every other API route: never cached, every header (token, admission pass, idempotency key) passed through
+  ordered_cache_behavior {
+    path_pattern               = "/api/*"
+    target_origin_id           = "ticketing-api"
+    viewer_protocol_policy     = "https-only"
+    allowed_methods            = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    cached_methods             = ["GET", "HEAD"]
+    compress                   = true
+    cache_policy_id            = local.managed_caching_disabled
+    origin_request_policy_id   = local.managed_all_viewer_except_host
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id # HSTS, nosniff, no framing on API answers too
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.api_prefix.arn
+    }
   }
 
   default_cache_behavior {
@@ -276,4 +384,9 @@ output "site_bucket" {
 
 output "site_distribution_id" {
   value = aws_cloudfront_distribution.site.id
+}
+
+# The API through CloudFront (what the site's config.json uses from Phase 5c on)
+output "api_edge_url" {
+  value = "https://${local.site_domain}/api"
 }
